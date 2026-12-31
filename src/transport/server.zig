@@ -22,6 +22,9 @@ const transmitter_mod = @import("../session/transmitter.zig");
 const QuotaAllocator = @import("../util/quota_allocator.zig").QuotaAllocator;
 const time = @import("../util/time.zig");
 
+/// A late copy of the original handshake arrives well within this time.
+const reconnect_silence_ms = 1000;
+
 const State = enum { connecting, connected, closing, closed };
 pub const SessionHandle = struct { endpoint: EndpointKey, owner: u64 };
 
@@ -29,6 +32,8 @@ pub const Options = struct {
     config: Config = .{},
     server_guid: u64 = 0,
     protocol_version: u8 = 11,
+    /// Other RakNet versions to accept, such as 10 for Minecraft 1.16. See Session.protocol_version.
+    additional_protocol_versions: []const u8 = &.{},
     advertisement: []const u8,
     receive_batch_size: usize = 32,
     socket_buffers: backend.BufferOptions = if (builtin.os.tag == .linux) .{ .receive_bytes = 4 * 1024 * 1024 } else .{},
@@ -68,6 +73,8 @@ const DeliveryBridge = struct {
                 self.session.sendControl(pong, .unreliable, self.now_ms) catch |err| return core_mod.deliverySendFailure(err);
             },
             .connection_request => |request| {
+                if (self.session.state != .connecting) return;
+                self.session.connection_requested = true;
                 var wire: [1024]u8 = undefined;
                 const remote = net_address.toRakNet(self.session.address);
                 var systems: [20]offline.Address = @splat(net_address.unspecified(remote));
@@ -75,7 +82,7 @@ const DeliveryBridge = struct {
                 self.session.sendControl(accepted, .reliable_ordered, self.now_ms) catch |err| return core_mod.deliverySendFailure(err);
             },
             .new_incoming_connection => {
-                if (self.session.state == .connecting) {
+                if (self.session.state == .connecting and self.session.connection_requested) {
                     self.session.state = .connected;
                     self.connected = true;
                     self.callbacks.connected(self.callbacks.context, self.session) catch return error.ApplicationFailure;
@@ -193,8 +200,11 @@ pub const Session = struct {
     scheduling_dirty: bool = false,
     deadlines: *deadline_queue.Queue,
     client_guid: u64,
+    /// RakNet version from the client's handshake.
+    protocol_version: u8 = 11,
     mtu: u16,
     state: State = .connecting,
+    connection_requested: bool = false,
     last_seen_ms: u64,
     handshake_deadline_ms: u64,
     idle_timeout_ms: u32,
@@ -448,7 +458,7 @@ pub const Session = struct {
         var due: [256]recovery.Due = undefined;
         const batch = self.core.collectRetransmissions(now_ms, due[0..@min(due.len, remaining)], remaining);
         if (batch.exhausted != 0) return error.RetransmissionLimitExceeded;
-        for (batch.items) |item| self.socket.send(self.address, item.data) catch return error.TransportFailure;
+        for (batch.items) |item| self.socket.sendLossy(self.address, item.data) catch return error.TransportFailure;
         return receipts_sent + batch.inspected;
     }
 
@@ -577,6 +587,7 @@ pub const Listener = struct {
             .{ .current_key = random[8..40].*, .previous_key = random[40..72].* },
             &self.limiter,
         );
+        self.handshake_handler.acceptAlso(options.additional_protocol_versions) catch unreachable;
         return self;
     }
 
@@ -758,7 +769,11 @@ pub const Listener = struct {
             };
             const key = endpointKey(message.from);
             if (self.sessions.get(key)) |session| {
-                try self.processExisting(session, key, message, now_ms, callbacks, &stats, &remaining);
+                if (session.state != .closed and isOfflineHandshake(message.data)) {
+                    self.processRepeatedHandshake(session, key, message, now_ms, callbacks, &stats);
+                } else {
+                    self.processExisting(session, key, message, now_ms, callbacks, &stats, &remaining);
+                }
                 continue;
             }
 
@@ -767,52 +782,10 @@ pub const Listener = struct {
                 continue;
             }
 
-            const action = self.handshake_handler.handle(message.data, &key, self.sourceKey(key), now_ms / 30_000, now_ms, self.handshake_output);
-            switch (action) {
+            switch (self.handleOffline(key, message, now_ms)) {
                 .drop => stats.rate_limited_or_dropped += 1,
-                .response => |wire| try self.socket.send(message.from, wire),
-                .accepted => |accepted| {
-                    if (self.sessions.count() >= self.config.listener.maximum_connections) {
-                        stats.rate_limited_or_dropped += 1;
-                        self.capacity_rejections += 1;
-                        const response = offline.encodeNoFreeIncomingConnections(self.handshake_handler.server_guid, self.handshake_output) catch continue;
-                        try self.socket.send(message.from, response);
-                        continue;
-                    }
-                    const session_allocator = self.session_quota.allocator();
-                    const session = Session.create(
-                        session_allocator,
-                        &self.socket,
-                        &self.deadlines,
-                        message.from,
-                        key,
-                        accepted.client_guid,
-                        accepted.mtu,
-                        now_ms,
-                        self.handshake_timeout_ms,
-                        &self.shared,
-                        self.config,
-                    ) catch {
-                        stats.rate_limited_or_dropped += 1;
-                        continue;
-                    };
-                    self.sessions.put(session_allocator, key, session) catch |err| {
-                        session.destroy();
-                        return err;
-                    };
-                    session.schedule() catch |err| {
-                        _ = self.sessions.remove(key);
-                        session.destroy();
-                        return err;
-                    };
-                    self.socket.send(message.from, accepted.response) catch |err| {
-                        _ = self.deadlines.remove(key);
-                        _ = self.sessions.remove(key);
-                        session.destroy();
-                        return err;
-                    };
-                    self.handshakes_started += 1;
-                },
+                .response => |wire| self.respond(message.from, wire, &stats),
+                .accepted => |accepted| self.acceptSession(key, message.from, accepted, now_ms, &stats),
             }
         }
         if (self.pending_message_index == self.pending_message_count) {
@@ -827,6 +800,94 @@ pub const Listener = struct {
         return stats;
     }
 
+    fn handleOffline(self: *Listener, key: EndpointKey, message: std.Io.net.IncomingMessage, now_ms: u64) handshake.Action {
+        return self.handshake_handler.handle(
+            message.data,
+            net_address.toRakNet(message.from),
+            &key,
+            self.sourceKey(key),
+            now_ms / 30_000,
+            now_ms,
+            self.handshake_output,
+        );
+    }
+
+    // A failed reply is that client's packet loss. It must not end the turn for everyone else.
+    fn respond(self: *Listener, remote: std.Io.net.IpAddress, wire: []const u8, stats: *PollStats) void {
+        self.socket.sendLossy(remote, wire) catch {
+            stats.transport_failures += 1;
+        };
+    }
+
+    fn acceptSession(self: *Listener, key: EndpointKey, remote: std.Io.net.IpAddress, accepted: handshake.Accepted, now_ms: u64, stats: *PollStats) void {
+        if (self.sessions.count() >= self.config.listener.maximum_connections) {
+            stats.rate_limited_or_dropped += 1;
+            self.capacity_rejections += 1;
+            const response = offline.encodeNoFreeIncomingConnections(self.handshake_handler.server_guid, self.handshake_output) catch return;
+            return self.respond(remote, response, stats);
+        }
+        self.createSession(key, remote, accepted, now_ms) catch {
+            stats.rate_limited_or_dropped += 1;
+            return;
+        };
+        self.handshakes_started += 1;
+        self.respond(remote, accepted.response, stats);
+    }
+
+    fn createSession(self: *Listener, key: EndpointKey, remote: std.Io.net.IpAddress, accepted: handshake.Accepted, now_ms: u64) !void {
+        const session_allocator = self.session_quota.allocator();
+        try self.sessions.ensureUnusedCapacity(session_allocator, 1);
+        const session = try Session.create(
+            session_allocator,
+            &self.socket,
+            &self.deadlines,
+            remote,
+            key,
+            accepted.client_guid,
+            accepted.mtu,
+            now_ms,
+            self.handshake_timeout_ms,
+            &self.shared,
+            self.config,
+        );
+        errdefer session.destroy();
+        session.protocol_version = accepted.protocol_version;
+        try session.schedule();
+        self.sessions.putAssumeCapacity(key, session);
+    }
+
+    fn processRepeatedHandshake(
+        self: *Listener,
+        session: *Session,
+        key: EndpointKey,
+        message: std.Io.net.IncomingMessage,
+        now_ms: u64,
+        callbacks: Callbacks,
+        stats: *PollStats,
+    ) void {
+        session.flushReceipts() catch |err| {
+            recordSessionFailure(stats, core_mod.classifyTransitionError(.receipt, err).class);
+            return self.removeSession(key, callbacks);
+        };
+        switch (self.handleOffline(key, message, now_ms)) {
+            .drop => stats.rate_limited_or_dropped += 1,
+            .response => |wire| self.respond(message.from, wire, stats),
+            .accepted => |accepted| {
+                // The cookie proves the endpoint asked for this. Another GUID, or silence since the last
+                // connected datagram, means its earlier connection is gone and would only block it.
+                const replaces = accepted.client_guid != session.client_guid or
+                    (session.state != .connecting and time.elapsed(now_ms, session.last_seen_ms) >= reconnect_silence_ms);
+                if (!replaces) return self.respond(message.from, accepted.response, stats);
+                self.removeSession(key, callbacks);
+                if (!self.accepting) {
+                    stats.rate_limited_or_dropped += 1;
+                    return;
+                }
+                self.acceptSession(key, message.from, accepted, now_ms, stats);
+            },
+        }
+    }
+
     fn processExisting(
         self: *Listener,
         session: *Session,
@@ -836,32 +897,10 @@ pub const Listener = struct {
         callbacks: Callbacks,
         stats: *PollStats,
         remaining: *usize,
-    ) !void {
+    ) void {
         if (session.state == .closed) {
             self.removeSession(key, callbacks);
             stats.rate_limited_or_dropped += 1;
-            return;
-        }
-        if (isOfflineHandshake(message.data)) {
-            session.flushReceipts() catch |err| {
-                recordSessionFailure(stats, core_mod.classifyTransitionError(.receipt, err).class);
-                session.state = .closed;
-                self.removeSession(key, callbacks);
-                return;
-            };
-            const repeated = self.handshake_handler.handle(
-                message.data,
-                &key,
-                self.sourceKey(key),
-                now_ms / 30_000,
-                now_ms,
-                self.handshake_output,
-            );
-            switch (repeated) {
-                .drop => stats.rate_limited_or_dropped += 1,
-                .response => |wire| try self.socket.send(message.from, wire),
-                .accepted => |accepted| try self.socket.send(message.from, accepted.response),
-            }
             return;
         }
         session.scheduling_deferred = true;
@@ -878,7 +917,8 @@ pub const Listener = struct {
         };
         var bridge: DeliveryBridge = .{ .callbacks = callbacks, .session = session, .now_ms = now_ms };
         const processed_incoming = session.core.processIncomingCountedWithScratch(message.data, now_ms, self.frame_scratch, &bridge, DeliveryBridge.deliver) catch |err| {
-            remaining.* = 0;
+            // Bill the bytes scanned before rejection so bad input is bounded without ending the turn for others.
+            remaining.* -= @min(remaining.*, message.data.len / 64);
             const failure = core_mod.classifyIncomingError(err);
             if (failure.disposition == .reject) {
                 if (failure.class == .resource) stats.rate_limited_or_dropped += 1 else stats.malformed += 1;
@@ -1025,6 +1065,7 @@ fn validateOptions(options: Options) !void {
         options.receive_batch_size > 256 or
         options.advertisement.len > options.config.protocol.maximum_datagram_size -| 35 or
         options.maximum_session_memory_bytes == 0 or
+        options.additional_protocol_versions.len > handshake.maximum_additional_versions or
         options.handshake_timeout_ms == 0;
     if (invalid) return error.InvalidConfiguration;
 }
@@ -1211,6 +1252,122 @@ test "listener answers an offline ping over loopback" {
     try std.testing.expectEqual(@as(usize, 1), timer_stats.sessions_expired);
     try std.testing.expectEqual(@as(u32, 0), listener.sessions.count());
     try std.testing.expect(listener.nextDeadline() == null);
+}
+
+const HandshakePeer = struct {
+    socket: backend.Socket,
+    listener: *Listener,
+    connected: usize = 0,
+    disconnected: usize = 0,
+
+    fn init(listener: *Listener) !HandshakePeer {
+        return .{ .socket = try backend.Socket.bind(std.testing.io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), 2048), .listener = listener };
+    }
+
+    fn onConnected(raw: *anyopaque, _: *Session) !void {
+        const self: *HandshakePeer = @ptrCast(@alignCast(raw));
+        self.connected += 1;
+    }
+    fn onMessage(_: *anyopaque, _: *Session, _: receiver.BorrowedPayload) !void {}
+    fn onDisconnected(raw: *anyopaque, _: *Session) void {
+        const self: *HandshakePeer = @ptrCast(@alignCast(raw));
+        self.disconnected += 1;
+    }
+
+    fn poll(self: *HandshakePeer) !PollStats {
+        return self.listener.poll(.none, .{ .context = self, .connected = onConnected, .message = onMessage, .disconnected = onDisconnected });
+    }
+
+    fn open(self: *HandshakePeer, version: u8, guid: u64) !*Session {
+        const server = self.listener.socket.value.address;
+        var output: [1200]u8 = undefined;
+        var input: [2048]u8 = undefined;
+        try self.socket.send(server, try offline.encodeOpenConnectionRequest1(version, 1200, &output));
+        _ = try self.poll();
+        const reply = try offline.decodeOpenConnectionReply1((try self.socket.value.receive(std.testing.io, &input)).data);
+        try self.socket.send(server, try offline.encodeOpenConnectionRequest2(net_address.toRakNet(server), reply.cookie, reply.mtu, guid, &output));
+        _ = try self.poll();
+        const second = try offline.decodeOpenConnectionReply2((try self.socket.value.receive(std.testing.io, &input)).data, 576, 1492);
+        try std.testing.expectEqual(net_address.toRakNet(self.socket.value.address), second.client_address);
+        return self.listener.sessions.get(endpointKey(self.socket.value.address)).?;
+    }
+};
+
+test "one listener accepts several versions and reports them per session" {
+    const listener = try Listener.listen(std.testing.allocator, std.testing.io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{ .advertisement = "test", .additional_protocol_versions = &.{10} });
+    defer listener.destroy();
+    for ([_]u8{ 10, 11 }, 1..) |version, count| {
+        var peer = try HandshakePeer.init(listener);
+        defer peer.socket.close();
+        const session = try peer.open(version, version);
+        try std.testing.expectEqual(version, session.protocol_version);
+        try std.testing.expectEqual(count, listener.sessions.count());
+    }
+}
+
+test "a client that lost its connection can reconnect from the same endpoint at once" {
+    const listener = try Listener.listen(std.testing.allocator, std.testing.io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{ .advertisement = "test" });
+    defer listener.destroy();
+    var peer = try HandshakePeer.init(listener);
+    defer peer.socket.close();
+
+    const first = try peer.open(11, 1);
+    first.state = .connected;
+    const first_handle = first.sessionHandle();
+    // A late copy of the handshake keeps the live connection.
+    first.last_seen_ms = time.nowMilliseconds(std.testing.io);
+    try std.testing.expectEqual(first_handle, (try peer.open(11, 1)).sessionHandle());
+    try std.testing.expectEqual(@as(usize, 0), peer.disconnected);
+
+    // A restarted client has a new GUID.
+    const second = try peer.open(11, 2);
+    try std.testing.expect(!std.meta.eql(first_handle, second.sessionHandle()));
+    try std.testing.expectEqual(State.connecting, second.state);
+    try std.testing.expectEqual(@as(usize, 1), peer.disconnected);
+
+    // The same client gave up on a silent connection.
+    second.state = .connected;
+    const second_handle = second.sessionHandle();
+    second.last_seen_ms -= reconnect_silence_ms;
+    const third = try peer.open(11, 2);
+    try std.testing.expect(!std.meta.eql(second_handle, third.sessionHandle()));
+    try std.testing.expectEqual(@as(usize, 2), peer.disconnected);
+    try std.testing.expectEqual(@as(usize, 1), listener.sessions.count());
+    try std.testing.expectEqual(@as(usize, 1), listener.deadlines.count());
+}
+
+test "connected traffic requires a connection request first" {
+    const listener = try Listener.listen(std.testing.allocator, std.testing.io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{ .advertisement = "test" });
+    defer listener.destroy();
+    var peer = try HandshakePeer.init(listener);
+    defer peer.socket.close();
+    const session = try peer.open(11, 1);
+    const callbacks: Callbacks = .{ .context = &peer, .connected = HandshakePeer.onConnected, .message = HandshakePeer.onMessage };
+    var bridge: DeliveryBridge = .{ .callbacks = callbacks, .session = session, .now_ms = time.nowMilliseconds(std.testing.io) };
+    var wire: [512]u8 = undefined;
+    const incoming = try connected.encodeAddressList(.incoming, net_address.toRakNet(peer.socket.value.address), 0, &.{}, 1, 2, &wire);
+    try DeliveryBridge.deliver(&bridge, .{ .bytes = incoming });
+    try std.testing.expectEqual(State.connecting, session.state);
+    try std.testing.expectEqual(@as(usize, 0), peer.connected);
+}
+
+test "malformed datagrams do not end the turn for other peers" {
+    const listener = try Listener.listen(std.testing.allocator, std.testing.io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{ .advertisement = "test" });
+    defer listener.destroy();
+    var bad = try HandshakePeer.init(listener);
+    defer bad.socket.close();
+    _ = try bad.open(11, 1);
+    var invalid = [_]u8{0x80};
+    var ping_wire: [33]u8 = undefined;
+    const ping = try offline.encodeUnconnectedPing(1, 2, &ping_wire);
+    const flags: std.Io.net.IncomingMessage.Flags = @bitCast(@as(u8, 0));
+    for (listener.messages[0..8]) |*message| message.* = .{ .from = bad.socket.value.address, .data = &invalid, .control = &.{}, .flags = flags };
+    listener.messages[8] = .{ .from = bad.socket.value.address, .data = @constCast(ping), .control = &.{}, .flags = flags };
+    listener.messages[8].from.ip4.port ^= 1;
+    listener.pending_message_count = 9;
+    const stats = try bad.poll();
+    try std.testing.expectEqual(@as(usize, 8), stats.malformed);
+    try std.testing.expectEqual(@as(usize, 9), stats.datagrams);
 }
 
 test "native handles reject reconnects and shutdown fails pending sends before notification" {
@@ -1686,7 +1843,7 @@ test "incoming callback sends and receipts update the global deadline once" {
     var stats: PollStats = .{};
     var remaining: usize = 256;
     const before = listener.deadlines.diagnostics.upserts;
-    try listener.processExisting(session, session.key, .{ .from = peer.value.address, .data = wire.items, .control = &.{}, .flags = @bitCast(@as(u8, 0)) }, time.nowMilliseconds(io), .{ .context = &unused, .connected = Echo.connected, .message = Echo.message }, &stats, &remaining);
+    listener.processExisting(session, session.key, .{ .from = peer.value.address, .data = wire.items, .control = &.{}, .flags = @bitCast(@as(u8, 0)) }, time.nowMilliseconds(io), .{ .context = &unused, .connected = Echo.connected, .message = Echo.message }, &stats, &remaining);
     try std.testing.expectEqual(before + 1, listener.deadlines.diagnostics.upserts);
     try std.testing.expect(!session.scheduling_deferred);
     try std.testing.expect(!session.scheduling_dirty);

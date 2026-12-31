@@ -151,6 +151,18 @@ pub const Socket = struct {
         self.traffic.maximum_send_batch = @max(self.traffic.maximum_send_batch, 1);
         self.recordSent(data);
     }
+    /// Like send, but a route that is briefly unavailable counts as packet loss.
+    pub fn sendLossy(self: *Socket, destination: std.Io.net.IpAddress, data: []const u8) !void {
+        self.send(destination, data) catch |err| if (isUnreachable(err)) {
+            self.traffic.send_drops += 1;
+        } else return err;
+    }
+    fn isUnreachable(err: anyerror) bool {
+        return switch (err) {
+            error.NetworkUnreachable, error.HostUnreachable, error.NetworkDown => true,
+            else => false,
+        };
+    }
     fn recordSent(self: *Socket, data: []const u8) void {
         self.traffic.bytes_sent += data.len;
         if (data.len == 0) return;
@@ -171,7 +183,11 @@ pub const Socket = struct {
                 self.traffic.send_drops += messages.len;
                 return;
             },
-            else => return err,
+            else => {
+                if (!isUnreachable(err)) return err;
+                self.traffic.send_drops += messages.len;
+                return;
+            },
         };
         self.traffic.datagrams_sent += messages.len;
         self.traffic.maximum_send_batch = @max(self.traffic.maximum_send_batch, messages.len);
@@ -402,7 +418,11 @@ fn bindReusePort(address: std.Io.net.IpAddress) !std.Io.net.Socket {
         .ip6 => linux.AF.INET6,
     };
     const created = linux.socket(family, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, linux.IPPROTO.UDP);
-    if (linux.errno(created) != .SUCCESS) return error.SocketCreateFailed;
+    switch (linux.errno(created)) {
+        .SUCCESS => {},
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        else => return error.SocketCreateFailed,
+    }
     const fd: std.Io.net.Socket.Handle = @intCast(created);
     errdefer _ = linux.close(fd);
     var enabled: c_int = 1;
@@ -542,7 +562,7 @@ test "native receive keeps datagram boundaries and drops truncation for IPv4 and
     if (builtin.os.tag != .linux) return;
     for ([_][]const u8{ "127.0.0.1:0", "[::1]:0" }) |literal| {
         const address = try std.Io.net.IpAddress.parseLiteral(literal);
-        var receiver = try Socket.bind(std.testing.io, address, 8);
+        var receiver = Socket.bind(std.testing.io, address, 8) catch |err| return if (err == error.AddressFamilyUnsupported) error.SkipZigTest else err;
         defer receiver.close();
         var sender = try Socket.bind(std.testing.io, address, 64);
         defer sender.close();

@@ -548,7 +548,8 @@ test "listener local address supports port zero and reuse port" {
     }
     for ([_][]const u8{ "127.0.0.1:0", "[::1]:0" }) |literal| {
         const address = try std.Io.net.IpAddress.parseLiteral(literal);
-        const first = try raknet.Server.listen(std.testing.allocator, io, address, .{ .advertisement = "MCPE;reuse", .reuse_port = true });
+        const first = raknet.Server.listen(std.testing.allocator, io, address, .{ .advertisement = "MCPE;reuse", .reuse_port = true }) catch |err|
+            return if (err == error.AddressFamilyUnsupported) error.SkipZigTest else err;
         defer first.destroy();
         const bound = first.localAddress();
         switch (bound) {
@@ -570,7 +571,8 @@ test "IPv6 local addresses and fragmented payloads respect the negotiated MTU" {
     defer io_instance.deinit();
     const io = io_instance.io();
     const address = try std.Io.net.IpAddress.parseLiteral("[::1]:0");
-    const listener = try raknet.Server.listen(std.testing.allocator, io, address, .{ .advertisement = "MCPE;IPv6" });
+    const listener = raknet.Server.listen(std.testing.allocator, io, address, .{ .advertisement = "MCPE;IPv6" }) catch |err|
+        return if (err == error.AddressFamilyUnsupported) error.SkipZigTest else err;
     defer listener.destroy();
     const Harness = struct {
         listener: *raknet.Server,

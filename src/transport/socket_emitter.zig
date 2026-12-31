@@ -10,7 +10,7 @@ pub const Emitter = struct {
 
     pub fn emit(raw: *anyopaque, wire: []const u8) session_core.SendError!void {
         const self: *Emitter = @ptrCast(@alignCast(raw));
-        self.socket.send(self.address, wire) catch return error.TransportFailure;
+        self.socket.sendLossy(self.address, wire) catch return error.TransportFailure;
         self.count += 1;
     }
 };
