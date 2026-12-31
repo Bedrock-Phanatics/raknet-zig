@@ -2,7 +2,7 @@
 
 A RakNet client and server library for Minecraft: Bedrock Edition, written in Zig.
 
-> Version 0.2.6. Public APIs may change before 1.0.
+> Version 0.4.0. Public APIs may change before 1.0.
 
 ## Install
 
@@ -96,15 +96,23 @@ Ordered delivery that exhausts a turn budget resumes on the next deadline. Exter
 
 Use `Session.sessionHandle()` and `Server.lookupSession(handle)` for commands crossing into the owner thread. Lookup returns null after removal or closure and rejects a handle from an earlier connection at the same endpoint. Handles contain no session pointer. The returned pointer is borrowed until that session is removed. Resolve it again for each command; copy `address` and `client_guid` when handling connection events. `statistics().smoothed_rtt_ms` exposes the existing transport RTT estimate.
 
-`Client.close()` starts graceful shutdown. Keep calling `poll()` or `processTimersWithMessages()` until `isClosed()` is true. `Session.close()` requires continued listener polling. Closing rejects new sends and drains pending data until the shutdown timeout. `closeNow()` rejects sends immediately and fails outstanding receipts; listener polling removes closed server sessions. A forced close does not guarantee delivery of a disconnect notification.
+`Client.close()` starts graceful shutdown. Keep calling `poll()` or `processTimersWithMessages()` until `isClosed()` is true. `Session.close()` requires continued listener polling. Closing rejects new sends and drains pending data until the shutdown timeout. `closeNow()` rejects sends immediately and fails outstanding receipts; listener polling removes closed server sessions. Every end other than one the peer asked for, whether forced, timed out or caused by an error, sends one unacknowledged disconnect notification. If that datagram is lost, the peer notices through its own timeout.
 
 For staged server shutdown, call `stopAccepting()` to stop new offline handshakes, then close selected sessions, or call `beginShutdown()` to close all of them. Continue processing turns until `statistics().active_sessions` is zero or the host deadline expires. Cancel or await pending `waitReadable()` calls, then use `closeWithCallbacks(callbacks)` to force any remaining sessions closed. Drain their receipts and clear host state in `disconnected`; the session is destroyed immediately after that callback. `close()` and `destroy()` alone do not invoke callbacks. Destruction frees unconsumed receipts. Listener address, buffer sizes, and statistics remain readable after `close()`.
 
 Keep transport operations and receipt polling on the owner thread. Do not recursively poll, close the listener, or destroy transport objects from a callback. Session callbacks may send or close their session. `nextDeadline()` returns an already-due deadline when received datagrams remain buffered; `processTimers()` does not consume those datagrams, so call `poll()` before waiting again. Compute `pollTimeout()` on the owner before starting `waitReadable()`. The host supplies its bounded command queue and cancels or rearms the wait when commands arrive.
 
-`Callbacks.filter_datagram` runs before session lookup and RakNet parsing. Return `true` to continue validation or `false` to drop or consume the datagram. A host can use its own bounded address block table with expiry here, or validate a separate UDP query protocol. The input is untrusted and borrowed for the callback only; keep work bounded and never forward unchecked bytes to payload callbacks. `sendRaw(address, bytes)` sends a bounded UDP response using the same source-IP and global rate limits as offline traffic. Source ports cannot reset those limits. Cookies still bind the complete endpoint.
+`Callbacks.filter_datagram` runs before session lookup and RakNet parsing. Return `true` to continue validation or `false` to drop or consume the datagram. A host can use its own bounded address block table with expiry here, or validate a separate UDP query protocol. The input is untrusted and borrowed for the callback only; keep work bounded and never forward unchecked bytes to payload callbacks. `sendRaw(address, bytes)` sends a bounded UDP response using the same per-source and global rate limits as server list pings. Sources are IPv4 addresses or IPv6 /64 networks, so neither ports nor addresses within a network reset those limits. Pings, connection requests and requests that returned a valid cookie are limited separately, so a flood of one kind leaves the others their share. Cookies still bind the complete endpoint.
 
 Negotiated MTU includes IP and UDP headers. Connected datagrams reserve 28 bytes for IPv4 and 48 for IPv6; frames also respect their 16-bit bit-length field and configured payload limit. IPv6 probes preserve RakNet's legacy 28-byte handshake convention by advertising a conservative value 20 bytes below the requested MTU. IPv6 probes below the configured minimum are rejected or omitted from the fallback ladder.
+
+Sequenced messages (`unreliable_sequenced`, `reliable_sequenced`) are delivered on arrival unless a newer one, or a later ordered message of their channel, was delivered first. They never hold back ordered messages.
+
+An application that cannot keep up calls `Session.setReceivePaused(true)`. Data datagrams are then dropped before they are read, so the sender slows down as it would on a congested link, and resuming asks for them again. Nothing reliable is lost. Keep pauses well below the peer's idle timeout and `split_timeout_ms`. A disconnect is not noticed during a pause.
+
+`ServerOptions.additional_protocol_versions` accepts up to seven more RakNet versions beside `protocol_version`, for example 10 for Minecraft 1.16, and `Session.protocol_version` says which one a client used. This covers only RakNet itself: translating game packets is up to the application.
+
+A client that lost its connection can reconnect from the same address and port at once. The listener replaces the old session when the handshake carries another client GUID, or when the old session has been silent for a second. The request must return the cookie, so it cannot be spoofed.
 
 Expired incomplete reliable split messages close the session and fail pending send receipts: already-ACKed fragments cannot be recovered after their assembly is discarded. Unreliable split messages may expire without closing. Conflicting fragment counts involving reliable traffic also close the session. Advanced `Core` integrations must handle errors from `expireSplits()`; direct reassembler users must check `ExpiryBatch.reliable_expired`.
 
@@ -122,23 +130,35 @@ Applications handle Bedrock login, authentication, and encryption.
 
 Compared with [sandertv/go-raknet v1.15.2](https://github.com/sandertv/go-raknet/tree/v1.15.2)
 using its own client against both servers, with reliable ordered echoes over
-loopback. RTT is localhost echo time, not player ping. Medians of three rounds on
-a Ryzen 5 5500 under WSL2, each server pinned to one CPU.
+loopback. RTT is localhost echo time, not player ping. Medians of three samples of
+0.4.0 on a shared cloud machine (4 CPUs, Xeon at 2.30 GHz), each server pinned to one CPU.
 
 **Paced load**, one request per connection per interval:
 
 | Workload | Server | RTT p50 / p99 (ms) | Server CPU | RSS (MiB) |
 | --- | --- | --- | ---: | ---: |
-| 100 conns, 128 B, 10/s | raknet-zig | 0.152 / 0.289 | 3.3% | 9.8 |
-|  | go-raknet | 0.192 / 0.696 | 6.9% | 11.2 |
-| 1,000 conns, 128 B, 10/s | raknet-zig | 0.259 / 1.244 | 16.9% | 83.4 |
-|  | go-raknet | 0.418 / 8.506 | 36.6% | 38.4 |
-| 4,096 conns, 128 B, 2.5/s | raknet-zig | 0.207 / 1.387 | 25.7% | 335.8 |
-|  | go-raknet | 0.379 / 232.503 | 70.1% | 105.1 |
-| 1,000 conns, 8 KiB, 1/s | raknet-zig | 0.172 / 0.350 | 10.6% | 100.4 |
-|  | go-raknet | 0.215 / 2.968 | 28.8% | 42.5 |
+| 100 conns, 128 B, 10/s | raknet-zig | 0.079 / 0.189 | 1.7% | 2.8 |
+|  | go-raknet | 0.097 / 0.356 | 4.7% | 11.0 |
+| 1,000 conns, 128 B, 10/s | raknet-zig | 0.112 / 0.388 | 8.8% | 13.8 |
+|  | go-raknet | 0.326 / 4.586 | 26.3% | 37.1 |
+| 4,096 conns, 128 B, 2.5/s | raknet-zig | 0.097 / 0.498 | 15.0% | 50.1 |
+|  | go-raknet | 0.271 / 12.407 | 52.3% | 98.9 |
+| 1,000 conns, 8 KiB, 1/s | raknet-zig | 0.110 / 0.302 | 5.5% | 27.8 |
+|  | go-raknet | 0.160 / 3.189 | 22.2% | 41.5 |
 
-**Impaired network and overload**, one outstanding request per connection:
+**Overload**, with one outstanding request per connection, or 32 for 8 KiB:
+
+| Workload | Server | Echoes/s | RTT p50 / p99 (ms) | RSS (MiB) | Completed runs |
+| --- | --- | ---: | --- | ---: | ---: |
+| 100 conns, 128 B | raknet-zig | 240,970 | 0.371 / 1.427 | 14.8 | 3/3 |
+|  | go-raknet | 73,745 | 0.369 / 4.070 | 97.1 | 3/3 |
+| 1,000 conns, 128 B | raknet-zig | 210,186 | 4.467 / 10.961 | 25.5 | 3/3 |
+|  | go-raknet | 89,197 | 0.526 / 272.194 | 137.2 | 3/3 |
+| 100 conns, 8 KiB | raknet-zig | 5,252 | 300 / 2,399 | 45.1 | 3/3 |
+|  | go-raknet | - | - | - | 0/3 |
+
+**Impaired network**, one outstanding request per connection. These runs are from 0.2.6 on
+a Ryzen 5 5500 under WSL2 and have not been repeated, so don't compare them with the tables above:
 
 | Workload | Server | Echoes/s | RTT p50 / p99 (ms) | Completed runs |
 | --- | --- | ---: | --- | ---: |
@@ -148,17 +168,13 @@ a Ryzen 5 5500 under WSL2, each server pinned to one CPU.
 |  | go-raknet | 1,338 | 20.4 / 621.4 | 0/3 |
 | 100 conns, 8 KiB, 50 ms RTT | raknet-zig | 1,570 | 50.5 / 149.3 | 3/3 |
 |  | go-raknet | 1,820 | 50.3 / 57.9 | 3/3 |
-| 100 conns, 128 B, saturated | raknet-zig | 109,325 | 0.874 / 1.598 | 3/3 |
-|  | go-raknet | 65,013 | 0.591 / 5.151 | 3/3 |
-| 1,000 conns, 128 B, saturated | raknet-zig | 90,915 | 3.475 / 276.844 | 3/3 |
-|  | go-raknet | 64,542 | 1.530 / 341.676 | 2/3 |
 
 Both servers delivered the full paced load. Incomplete go-raknet runs had
 failed connections or undrained requests. go-raknet's server has no congestion
-window, which helps it on large replies to its own client. raknet-zig uses more
-memory per session. Saturated runs show overload behavior, not healthy latency.
+window, which helps it on large replies to its own client. Saturated runs show
+overload behavior, not healthy latency.
 
-See [the samples](tests/interop/results.json), [how to reproduce them](tests/interop/README.md)
+See the samples of [0.4.0](tests/interop/results-0.4.0.json) and [0.2.6](tests/interop/results.json), [how to reproduce them](tests/interop/README.md)
 and [the performance audit](tests/interop/AUDIT.md).
 
 ## Development

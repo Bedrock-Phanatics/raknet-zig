@@ -103,6 +103,75 @@ RTT with 1% loss stayed at 69.7 → 69.9 ms and at 100 ms RTT 199.8 → 200.2 ms
 - **RTT sampling without the slow-start change** did not fix the collapse:
   8 KiB on one connection stayed at 10 echoes/s with a 300 ms p99.
 
+## 0.4.0: overload recovery, memory and long-running servers
+
+Measured on an Intel Xeon at 2.30 GHz with 4 CPUs (a shared cloud machine), Linux 6.18, Zig 0.17.0 ReleaseFast
+and Go 1.27.5, against revision `7d00d22` (0.3.4). The samples are in [results-0.4.0.json](results-0.4.0.json).
+
+**Connections left undrained by overload.** With 100 connections and 32 outstanding 8 KiB requests each, the
+server's socket overflows and drops the client's ACKs along with everything else. Every datagram whose ACK was
+lost ran into its own timeout, which doubled up to five seconds while the congestion window stayed at one MTU.
+Once the load ended nothing shortened those waits, so the backlog left at one datagram per timeout, longer than
+the three seconds the benchmark waits. Now the first ACK to arrive ends the backoff for everything outstanding,
+a peer that is still sending is probed once per timeout instead of being left alone, and the window recovers per
+acknowledged datagram. The acknowledgement blackouts in `tests/network_simulation.zig` cover it. Draining 225 KB after an
+outage in which no ACK arrives:
+
+| Outage | ACK delay | Before | After |
+| --- | --- | ---: | ---: |
+| 2 s | 20 ms | 2,615 ms | 1,248 ms |
+| 2 s | 100 ms | 5,495 ms | 3,168 ms |
+| 8 s | 20 ms | 5,615 ms | 1,248 ms |
+| 8 s | 100 ms | 8,495 ms | 3,168 ms |
+
+**Memory per session.** The largest parts were preallocated for the worst case:
+
+| Per idle session | Before | After |
+| --- | ---: | ---: |
+| Recovery metadata | 57,568 B | 2,536 B |
+| Receive and reliable windows | 8,192 B | 1,024 B |
+| ACK and NACK lists | 8,128 B | 32 B |
+
+They now grow with what is in flight and shrink again when idle.
+
+**Lookups after many sessions.** Zig's `std.HashMap` keeps a tombstone for every removed key. With 100 live
+sessions, rescheduling one timer took 73 ns on a fresh listener, 2.4 µs after 60,000 earlier sessions and 17 µs
+after 100,000. Timers now know their own place in the heap and sessions live in a map without tombstones, so past
+sessions cost nothing.
+
+**Before and after.** One listener pinned to one CPU, go-raknet's client, medians of three interleaved samples.
+Paced runs send one request per interval, saturated runs keep one outstanding, overload keeps 32:
+
+| Workload | Echoes/s | RTT p50 (µs) | RTT p99 (µs) | Server CPU | RSS (MiB) |
+| --- | --- | --- | --- | --- | --- |
+| Idle, 1,000 conns | - | - | - | 2.3% → 2.0% | 86.7 → 13.0 |
+| Paced, 100 conns, 128 B | 994 → 994 | 77 → 79 | 217 → 189 | 1.8% → 1.7% | 10.2 → 2.8 |
+| Paced, 1,000 conns, 128 B | 9,951 → 9,936 | 122 → 112 | 428 → 388 | 9.3% → 8.8% | 87.4 → 13.8 |
+| Paced, 4,096 conns, 128 B | 10,229 → 10,224 | 116 → 97 | 736 → 498 | 18.2% → 15.0% | 351.7 → 50.1 |
+| Paced, 1,000 conns, 8 KiB | 1,000 → 1,000 | 108 → 110 | 298 → 302 | 5.8% → 5.5% | 106.3 → 27.8 |
+| Saturated, 100 conns, 128 B | 230,653 → 240,970 | 399 → 371 | 1,251 → 1,427 | 96.1% → 96.8% | 19.3 → 14.8 |
+| Saturated, 1,000 conns, 128 B | 208,166 → 210,186 | 4,580 → 4,467 | 10,006 → 10,961 | 98.7% → 98.3% | 95.1 → 25.5 |
+| Overload, 100 conns, 8 KiB | 3,714 → 5,252 | 399,029 → 300,060 | 3,300,433 → 2,399,144 | 11.0% → 14.3% | 62.7 → 45.1 |
+
+In the overload runs a median of 7 of 100 connections were left undrained before, and none after. p99 under
+saturation is about 10% higher than before.
+
+**Several listeners.** Listeners share the port through `SO_REUSEPORT`, with 200 raknet-zig client connections
+at 128 B, saturated, and two CPUs for the server and two for the clients. With two listeners the clients were the
+limit, as the server used only 130% of its 200% CPU:
+
+| Listeners | Echoes/s | RTT p50 (µs) | RTT p99 (µs) | RSS (MiB) |
+| --- | --- | --- | --- | --- |
+| 1 | 100,448 → 105,586 | 1,986 → 1,886 | 2,258 → 2,187 | 18.7 → 3.9 |
+| 2 | 171,826 → 174,870 | 930 → 941 | 4,174 → 3,730 | 19.6 → 4.7 |
+
+Why p99 is higher with two was not examined. The clients saturating their two CPUs is the likely part of it.
+
+**What it costs.** Allocating on demand takes about 30 ns more per message when a queue empties after every
+one (`zig build bench`, `recovery_*` and `ordered_circular`), so give the listener a general-purpose allocator
+rather than the page allocator. On simulated 1 and 8 Mbit/s links, bursts of chunks mostly arrive as fast as
+before or faster. With 10 ms delayed ACKs, chunks during gameplay at 8 Mbit/s got slower (p50 714 to 969 ms).
+
 ## Remaining limits
 
 - Against clients that ACK every 100 ms, 8 KiB replies at 50 ms RTT reach 1,570
@@ -110,11 +179,7 @@ RTT with 1% loss stayed at 69.7 → 69.9 ms and at 100 ms RTT 199.8 → 200.2 ms
   while the window grows. go-raknet's server has no congestion window.
 - With one outstanding request, a lost last datagram is recovered only by the
   retransmission timer, so p99 under loss is roughly RTT plus one timeout.
-- In closed-loop 8 KiB overload with the go-raknet client, most samples leave one
-  or two connections undrained after three seconds, before and after change 5.
-  Overload is not a supported operating point, but the cause is not yet known.
-- Memory is higher than go-raknet's: 336 against 105 MiB RSS at 4,096 paced
-  sessions.
 - The receive buffer request only helps up to `rmem_max`. Raise that limit for
   large player counts.
-- Windows and multi-listener sharding were not measured in this pass.
+- Windows has not been measured since these changes. Its CI runs the tests only.
+- The impaired-network runs were not repeated for 0.4.0, because the machine had no `tc`.
