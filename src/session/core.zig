@@ -425,7 +425,7 @@ pub const Core = struct {
                 const reliable = reliable_messages != 0;
                 if (reliable) {
                     try bridge.core.trackSent(sequence, wire, wire.len, bridge.now_ms);
-                    bridge.core.recovery_state.setMessages(sequence, reliable_messages);
+                    bridge.core.recovery_state.setMessages(sequence, bridge.core.transmitter_state.reliable_index, @intCast(reliable_messages));
                 }
                 bridge.user_emit(bridge.user_context, wire) catch |err| {
                     if (reliable) bridge.core.rollbackSent(sequence, previous_newest);
@@ -457,7 +457,7 @@ pub const Core = struct {
                 const reliable = reliable_messages != 0;
                 if (reliable) {
                     try bridge.core.trackSent(sequence, wire, wire.len, bridge.now_ms);
-                    bridge.core.recovery_state.setMessages(sequence, reliable_messages);
+                    bridge.core.recovery_state.setMessages(sequence, bridge.core.transmitter_state.reliable_index, @intCast(reliable_messages));
                 }
                 bridge.user_emit(bridge.user_context, wire) catch |err| {
                     if (reliable) bridge.core.rollbackSent(sequence, previous_newest);
@@ -469,7 +469,7 @@ pub const Core = struct {
         if (self.sendRoom(1, now_ms) == 0) return .{};
         const available = std.math.cast(usize, self.congestion_state.available()) orelse std.math.maxInt(usize);
         return self.transmitter_state.pack(
-            QueuedMessages{ .iterator = self.outbound_state.iterator(lane), .remaining = self.reliableRoom() },
+            QueuedMessages{ .iterator = self.outbound_state.iterator(lane), .remaining = @min(self.reliableRoom(), recovery.maximum_datagram_messages) },
             scratch,
             available,
             &bridge,

@@ -16,12 +16,16 @@ const idle_retained_bytes = 16 * 1024;
 
 pub const StoragePolicy = enum { exact, size_classes, mtu_slabs };
 
+/// Reliable messages in a datagram, with consecutive indexes.
+const Messages = packed struct(u32) { first: u24 = 0, count: u8 = 0 };
+pub const maximum_datagram_messages = std.math.maxInt(u8);
+
 const Slot = struct {
     occupied: bool = false,
     sequence: u32 = 0,
     block_index: u32 = none,
     data_len: u16 = 0,
-    messages: u16 = 0,
+    messages: Messages = .{},
     sent_ms: u64 = 0,
     deadline_ms: u64 = 0,
     in_flight_bytes: u16 = 0,
@@ -124,16 +128,14 @@ pub const Recovery = struct {
         self.slotAt(@intCast(sequence % self.slot_count)).receipt = id;
     }
 
-    /// Reliable messages in a tracked datagram. They have consecutive indexes from the one in its first frame.
-    pub fn setMessages(self: *Recovery, sequence: u32, count_: u16) void {
-        self.slotAt(@intCast(sequence % self.slot_count)).messages = count_;
+    /// Reliable messages in a tracked datagram, with consecutive indexes from `first`.
+    pub fn setMessages(self: *Recovery, sequence: u32, first: u32, messages: u8) void {
+        self.slotAt(@intCast(sequence % self.slot_count)).messages = .{ .first = @intCast(uint24.normalize(first)), .count = messages };
     }
 
-    fn acknowledgeMessages(self: *Recovery, slot: *const Slot) void {
-        if (slot.messages == 0) return;
-        const first = std.mem.readInt(u24, self.blocks[slot.block_index].data[7..10], .little);
-        for (0..slot.messages) |offset| {
-            const index = uint24.add(first, @intCast(offset));
+    fn acknowledgeMessages(self: *Recovery, messages: Messages) void {
+        for (0..messages.count) |offset| {
+            const index = uint24.add(messages.first, @intCast(offset));
             if (uint24.distance(self.oldest_message, index) < reliable_span) self.acknowledged_messages.set(index % reliable_span);
         }
         while (self.acknowledged_messages.isSet(self.oldest_message % reliable_span)) {
@@ -476,7 +478,7 @@ pub const Recovery = struct {
         if (slot.transmissions == 1 or (original and slot.transmissions == 2)) {
             result.rtt_sample_ms = @max(result.rtt_sample_ms orelse 0, time.elapsed(now_ms, slot.sent_ms));
         }
-        self.acknowledgeMessages(slot);
+        self.acknowledgeMessages(slot.messages);
         if (notify) |callback| if (slot.receipt != 0) callback(context.?, slot.receipt);
         self.removeSlot(slot_index);
     }
@@ -1084,4 +1086,8 @@ test "resends survive page allocation failures" {
     try std.testing.expectEqual(@as(usize, 1), (try value.acknowledge(&.{.{ .first = 0, .last = 0 }}, 20, 1)).packets);
     failing.fail_index = std.math.maxInt(usize);
     try checkResendAllocationFailures(std.testing.allocator);
+}
+
+test "a slot stays within one cache line" {
+    try std.testing.expect(@sizeOf(Slot) <= 64);
 }
