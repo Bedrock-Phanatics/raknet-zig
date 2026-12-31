@@ -233,12 +233,19 @@ pub const Client = struct {
             .flush => _ = try self.flushQueuedAt(now_ms),
             .done => {
                 self.flushReceipts() catch {};
-                self.abort();
+                self.finish();
             },
         }
     }
-    // Keep the socket alive for pending readiness waits.
+    // Best effort: without it the server only notices once its own timeout runs out
     fn abort(self: *Client) void {
+        if (!self.closed) if (self.core.farewell(self.scratch)) |wire| {
+            self.socket.sendLossy(self.server, wire) catch {};
+        } else |_| {};
+        self.finish();
+    }
+    // Keep the socket alive for pending readiness waits.
+    fn finish(self: *Client) void {
         self.closed = true;
         self.core.failSendReceipts();
     }
@@ -250,10 +257,6 @@ pub const Client = struct {
     }
     /// Cancel or await pending waitReadable() calls first.
     pub fn destroy(self: *Client) void {
-        if (!self.closed and !self.core.disconnect_queued) {
-            var payload = [_]u8{@backingInt(offline.Id.disconnect_notification)};
-            _ = self.sendControlWire(&payload, .reliable_ordered, 0, time.nowMilliseconds(self.io)) catch {};
-        }
         self.abort();
         self.socket.close();
         self.receipts.deinit();
@@ -441,7 +444,7 @@ pub const Client = struct {
             }
             if (bridge.remote_disconnect) {
                 self.flushReceipts() catch {};
-                self.abort();
+                self.finish();
                 return delivered;
             }
         }
@@ -587,7 +590,7 @@ pub const Client = struct {
             self.timer_cursor = @intCast((timer + 1) % 6);
             if (bridge) |delivery| if (delivery.remote_disconnect) {
                 self.flushReceipts() catch {};
-                self.abort();
+                self.finish();
                 break;
             };
         }
@@ -611,7 +614,7 @@ pub const Client = struct {
         var due: [256]recovery.Due = undefined;
         const batch = self.core.collectRetransmissions(now_ms, due[0..@min(due.len, remaining)], remaining);
         if (batch.exhausted != 0) return error.RetransmissionLimitExceeded;
-        for (batch.items) |item| self.socket.send(self.server, item.data) catch return error.TransportFailure;
+        for (batch.items) |item| self.socket.sendLossy(self.server, item.data) catch return error.TransportFailure;
         return receipts_sent + batch.inspected;
     }
 

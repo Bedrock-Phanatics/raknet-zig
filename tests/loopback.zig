@@ -340,6 +340,7 @@ test "client and server complete a real loopback handshake" {
 
     harness.fail_messages = true;
     try client.send("\xfefail", .reliable_ordered, 0);
+    var notice: [1500]u8 = undefined;
     var failed_sessions: usize = 0;
     var malformed: usize = 0;
     var application_failures: usize = 0;
@@ -362,6 +363,10 @@ test "client and server complete a real loopback handshake" {
     try std.testing.expectEqual(@as(usize, 0), listener.deadlines.count());
     try std.testing.expectEqual(@as(usize, 1), harness.disconnected);
     try std.testing.expect(harness.user_data_on_disconnect);
+
+    // The failed session told the client before it went away
+    const farewell = try client.socket.receive(&notice, .{ .duration = .{ .raw = .fromMilliseconds(1_000), .clock = .awake } });
+    try std.testing.expect(std.mem.endsWith(u8, farewell.data, &.{ 0x00, 0x00, 0x08, 0x15 }));
 
     const retransmission_deadline = client.core.nextRetransmissionDeadline().?;
     try std.testing.expectEqual(retransmission_deadline, client.nextDeadline().?);

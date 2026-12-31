@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const uint24 = @import("../util/uint24.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 const empty_ref = std.math.maxInt(u32);
 const class_count = 4;
@@ -347,5 +348,5 @@ fn checkOrderedAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "ordered retention handles every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkOrderedAllocationFailures, .{});
+    try allocation_failures.check(checkOrderedAllocationFailures);
 }

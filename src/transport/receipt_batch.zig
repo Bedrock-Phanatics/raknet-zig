@@ -4,6 +4,7 @@ const backend = @import("socket.zig");
 const ack = @import("../protocol/ack.zig");
 const datagram = @import("../protocol/datagram.zig");
 const receiver = @import("../session/receiver.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 /// Encoding space used only while a batch is flushed. One is enough for every session of a socket.
 pub const Workspace = struct {
@@ -272,5 +273,5 @@ fn checkBatchAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "receipt batch initialization handles every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkBatchAllocationFailures, .{});
+    try allocation_failures.check(checkBatchAllocationFailures);
 }

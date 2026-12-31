@@ -193,6 +193,13 @@ pub const Transmitter = struct {
         return .{ .messages = count, .sent = .{ .datagrams = 1, .wire_bytes = wire.len } };
     }
 
+    /// A lone unreliable datagram outside flow control and tracking, for a connection that ends right after it.
+    pub fn farewell(self: *Transmitter, payload: []const u8, scratch: []u8) ![]const u8 {
+        const wire = try datagram.encodeData(self.datagram_sequence, &.{.{ .reliability = .unreliable, .payload = payload }}, scratch[0..self.datagramMtu()]);
+        self.datagram_sequence = uint24.add(self.datagram_sequence, 1);
+        return wire;
+    }
+
     pub fn packReady(self: *const Transmitter, source: anytype) !bool {
         var messages = source;
         const first = messages.next() orelse return false;

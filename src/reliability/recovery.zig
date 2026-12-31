@@ -3,6 +3,7 @@ const std = @import("std");
 const ack = @import("../protocol/ack.zig");
 const time = @import("../util/time.zig");
 const uint24 = @import("../util/uint24.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 const none = std.math.maxInt(u32);
 const class_count = 5;
@@ -851,7 +852,7 @@ fn checkMetadataGrowth(allocator: std.mem.Allocator) !void {
 }
 
 test "recovery metadata grows without moving sequence slots or losing old ACK aliases" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkMetadataGrowth, .{});
+    try allocation_failures.check(checkMetadataGrowth);
 }
 
 test "duplicate NACKs are idempotent" {
@@ -927,7 +928,7 @@ fn checkAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "recovery cleans up after every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkAllocationFailures, .{});
+    try allocation_failures.check(checkAllocationFailures);
 }
 
 test "untrack repairs deadlines and active teardown releases storage" {

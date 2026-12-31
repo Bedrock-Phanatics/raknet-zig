@@ -13,6 +13,7 @@ const uint24 = @import("../util/uint24.zig");
 const outbound_queue = @import("outbound_queue.zig");
 const receiver = @import("receiver.zig");
 const transmitter = @import("transmitter.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 pub const FlushResult = transmitter.Sent;
 
 pub const Statistics = struct {
@@ -310,6 +311,11 @@ pub const Core = struct {
         self.transmitter_state.deinit();
         if (self.owns_ack_records) self.allocator.free(self.ack_records);
         self.* = undefined;
+    }
+
+    /// Tells the other side it is over without waiting for room in the queue or the congestion window.
+    pub fn farewell(self: *Core, scratch: []u8) ![]const u8 {
+        return self.transmitter_state.farewell(&.{@backingInt(offline.Id.disconnect_notification)}, scratch);
     }
 
     pub const SendFn = *const fn (context: *anyopaque, wire: []const u8) SendError!void;
@@ -871,7 +877,7 @@ fn checkReceiptAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "optional receipt storage survives all allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReceiptAllocationFailures, .{});
+    try allocation_failures.check(checkReceiptAllocationFailures);
 }
 
 test "core validates ACKs against actual send state" {

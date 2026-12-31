@@ -2,6 +2,7 @@ const std = @import("std");
 
 const payload_mod = @import("../payload.zig");
 const frame = @import("../protocol/frame.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 const none = std.math.maxInt(u32);
 const idle_slots = 16;
@@ -273,7 +274,7 @@ fn checkAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "queue handles every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkAllocationFailures, .{});
+    try allocation_failures.check(checkAllocationFailures);
 }
 
 fn checkGrowthFailures(allocator: std.mem.Allocator) !void {
@@ -294,7 +295,7 @@ fn checkGrowthFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "lazy queue grows across capacity boundaries and allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkGrowthFailures, .{});
+    try allocation_failures.check(checkGrowthFailures);
 }
 
 test "application traffic cannot consume reserved control slots" {

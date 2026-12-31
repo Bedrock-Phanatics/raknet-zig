@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const BorrowedPayload = @import("payload.zig").BorrowedPayload;
+pub const Callbacks = @import("transport/server.zig").Callbacks;
 pub const CancelResult = @import("session/core.zig").CancelResult;
 pub const Client = @import("transport/client.zig").Client;
 pub const ClientOptions = @import("transport/client.zig").Options;
@@ -8,6 +9,7 @@ pub const Config = @import("config.zig").Config;
 pub const FlushResult = @import("session/core.zig").FlushResult;
 pub const ListenerStatistics = @import("transport/server.zig").ListenerStatistics;
 pub const OwnedPayload = @import("payload.zig").OwnedPayload;
+pub const PollStats = @import("transport/server.zig").PollStats;
 pub const Pong = @import("transport/ping.zig").Pong;
 pub const SendHandle = @import("session/core.zig").SendHandle;
 pub const SendReceipt = @import("session/core.zig").SendReceipt;

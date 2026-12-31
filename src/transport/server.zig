@@ -21,6 +21,7 @@ const socket_emitter = @import("socket_emitter.zig");
 const transmitter_mod = @import("../session/transmitter.zig");
 const QuotaAllocator = @import("../util/quota_allocator.zig").QuotaAllocator;
 const time = @import("../util/time.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 /// A late copy of the original handshake arrives well within this time.
 const reconnect_silence_ms = 1000;
@@ -289,12 +290,13 @@ pub const Session = struct {
     }
     pub fn closeNow(self: *Session) void {
         if (self.state == .closed) return;
-        const now_ms = time.nowMilliseconds(self.socket.io);
-        if ((self.state == .connected or self.state == .closing) and !self.core.disconnect_queued) {
-            const payload = [_]u8{@backingInt(offline.Id.disconnect_notification)};
-            self.sendControl(&payload, .reliable_ordered, now_ms) catch {};
-        }
-        self.closeAt(now_ms);
+        self.sayFarewell();
+        self.closeAt(time.nowMilliseconds(self.socket.io));
+    }
+    // Best effort: without it the other side only notices once its own timeout runs out
+    fn sayFarewell(self: *Session) void {
+        const wire = self.core.farewell(self.scratch) catch return;
+        self.socket.sendLossy(self.address, wire) catch {};
     }
     fn advanceClose(self: *Session, now_ms: u64) !void {
         if (self.state != .closing) return;
@@ -467,7 +469,9 @@ pub const Session = struct {
     }
 
     fn closeOnErrorAt(self: *Session, transition: core_mod.SessionTransition, err: anyerror, now_ms: u64) void {
-        if (core_mod.classifyTransitionError(transition, err).disposition == .close_session) self.closeAt(now_ms);
+        if (core_mod.classifyTransitionError(transition, err).disposition != .close_session) return;
+        self.sayFarewell();
+        self.closeAt(now_ms);
     }
 
     fn closeAt(self: *Session, now_ms: u64) void {
@@ -910,9 +914,7 @@ pub const Listener = struct {
             const dirty = session.scheduling_dirty;
             session.scheduling_dirty = false;
             if (dirty) session.schedule() catch {
-                recordSessionFailure(stats, .internal);
-                session.state = .closed;
-                self.removeSession(key, callbacks);
+                self.endSession(session, .internal, callbacks, stats);
             };
         };
         var bridge: DeliveryBridge = .{ .callbacks = callbacks, .session = session, .now_ms = now_ms };
@@ -925,10 +927,8 @@ pub const Listener = struct {
                 return;
             }
 
-            recordSessionFailure(stats, failure.class);
-            session.state = .closed;
             removed = true;
-            self.removeSession(key, callbacks);
+            self.endSession(session, failure.class, callbacks, stats);
             return;
         };
         session.last_seen_ms = now_ms;
@@ -939,28 +939,21 @@ pub const Listener = struct {
         remaining.* -= @min(remaining.*, extra_work);
         if (incoming == .data) {
             session.queueReceipt(incoming.data, now_ms) catch |err| {
-                const failure = core_mod.classifyTransitionError(.receipt, err);
-                recordSessionFailure(stats, failure.class);
-                session.state = .closed;
                 removed = true;
-                self.removeSession(key, callbacks);
+                self.endSession(session, core_mod.classifyTransitionError(.receipt, err).class, callbacks, stats);
                 return;
             };
         }
         if (session.state != .closed) {
             const flushed = session.flushQueuedAtLimit(now_ms, remaining.*) catch |err| {
-                recordSessionFailure(stats, core_mod.classifyTransitionError(.application_send, err).class);
-                session.state = .closed;
                 removed = true;
-                self.removeSession(key, callbacks);
+                self.endSession(session, core_mod.classifyTransitionError(.application_send, err).class, callbacks, stats);
                 return;
             };
             remaining.* -= @min(remaining.*, flushed.datagrams);
             session.advanceClose(now_ms) catch |err| {
-                recordSessionFailure(stats, core_mod.classifyTransitionError(.application_send, err).class);
-                session.state = .closed;
                 removed = true;
-                self.removeSession(key, callbacks);
+                self.endSession(session, core_mod.classifyTransitionError(.application_send, err).class, callbacks, stats);
                 return;
             };
         }
@@ -999,6 +992,7 @@ pub const Listener = struct {
                 time.reached(now_ms, time.deadline(session.last_seen_ms, session.idle_timeout_ms)))
             {
                 stats.sessions_expired += 1;
+                session.sayFarewell();
                 self.removeSession(entry.key, callbacks);
                 remaining -= 1;
                 continue;
@@ -1008,16 +1002,14 @@ pub const Listener = struct {
             session.scheduling_deferred = true;
             var bridge: DeliveryBridge = .{ .callbacks = callbacks, .session = session, .now_ms = now_ms };
             const used = session.processDueTimers(now_ms, quota, &bridge) catch |err| {
-                recordSessionFailure(stats, if (err == error.RetransmissionLimitExceeded) .transport else core_mod.classifyIncomingError(err).class);
-                session.state = .closed;
-                self.removeSession(entry.key, callbacks);
+                self.endSession(session, if (err == error.RetransmissionLimitExceeded) .transport else core_mod.classifyIncomingError(err).class, callbacks, stats);
                 continue;
             };
             if (bridge.connected) self.handshakes_completed += 1;
             remaining -= @min(remaining, @max(@as(usize, 1), used));
             session.advanceClose(now_ms) catch |err| {
-                recordSessionFailure(stats, core_mod.classifyTransitionError(.application_send, err).class);
-                session.state = .closed;
+                self.endSession(session, core_mod.classifyTransitionError(.application_send, err).class, callbacks, stats);
+                continue;
             };
             if (session.state == .closed) {
                 session.flushReceipts() catch |err| {
@@ -1029,9 +1021,7 @@ pub const Listener = struct {
             session.scheduling_deferred = false;
             session.scheduling_dirty = false;
             session.schedule() catch {
-                recordSessionFailure(stats, .internal);
-                session.state = .closed;
-                self.removeSession(entry.key, callbacks);
+                self.endSession(session, .internal, callbacks, stats);
             };
         }
     }
@@ -1044,6 +1034,14 @@ pub const Listener = struct {
         var source = endpoint;
         @memset(source[17..19], 0);
         return std.hash.Wyhash.hash(self.source_secret, &source);
+    }
+
+    // A failure on this side. The other one may be fine, so it gets to know.
+    fn endSession(self: *Listener, session: *Session, class: core_mod.IncomingErrorClass, callbacks: Callbacks, stats: *PollStats) void {
+        recordSessionFailure(stats, class);
+        if (session.state != .closed) session.sayFarewell();
+        session.state = .closed;
+        self.removeSession(session.key, callbacks);
     }
 
     fn removeSession(self: *Listener, key: EndpointKey, callbacks: Callbacks) void {
@@ -1957,5 +1955,5 @@ fn listenerAllocationScenario(allocator: std.mem.Allocator) !void {
 }
 
 test "listener initialization handles every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, listenerAllocationScenario, .{});
+    try allocation_failures.check(listenerAllocationScenario);
 }

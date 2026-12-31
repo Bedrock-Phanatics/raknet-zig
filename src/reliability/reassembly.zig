@@ -3,6 +3,7 @@ const std = @import("std");
 const OwnedPayload = @import("../payload.zig").OwnedPayload;
 const time = @import("../util/time.zig");
 const frame = @import("../protocol/frame.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 const none = std.math.maxInt(u32);
 const class_sizes = [_]usize{ 64, 256, 576, 1200 };
@@ -638,7 +639,7 @@ fn checkReassemblyAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "split reassembly handles every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReassemblyAllocationFailures, .{});
+    try allocation_failures.check(checkReassemblyAllocationFailures);
 }
 
 test "expiry inspects only due assemblies" {

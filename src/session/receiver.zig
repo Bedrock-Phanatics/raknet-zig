@@ -8,6 +8,7 @@ const ordered_store = @import("../reliability/ordered_store.zig");
 const reassembly = @import("../reliability/reassembly.zig");
 const receive_window = @import("../reliability/receive_window.zig");
 const uint24 = @import("../util/uint24.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 test "split frames cannot change their delivery channel" {
     const Counter = struct {
@@ -815,7 +816,7 @@ fn checkOrderedReceiveAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "ordered receive state survives every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkOrderedReceiveAllocationFailures, .{});
+    try allocation_failures.check(checkOrderedReceiveAllocationFailures);
 }
 
 fn checkSplitReceiveAllocationFailures(allocator: std.mem.Allocator) !void {
@@ -888,7 +889,7 @@ fn checkSplitReceiveAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "split receive state survives every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkSplitReceiveAllocationFailures, .{});
+    try allocation_failures.check(checkSplitReceiveAllocationFailures);
 }
 
 const TestCollector = struct {
