@@ -422,6 +422,10 @@ pub const Client = struct {
             remaining -= 1;
             if (!std.meta.eql(message.from, self.server) or isLateOfflineReply(message.data)) continue;
             const now_ms = latest_ms;
+            if (self.core.dropPaused(message.data)) {
+                self.last_seen_ms = now_ms;
+                continue;
+            }
             var bridge: PollBridge = .{ .client = self, .context = context, .callback = on_message, .now_ms = now_ms };
             const processed_incoming = self.core.processIncomingCountedWithScratch(message.data, now_ms, self.frame_scratch, &bridge, PollBridge.deliver) catch |err| {
                 if (core_mod.incomingErrorDisposition(err) == .reject) {
@@ -543,6 +547,20 @@ pub const Client = struct {
         const delay = if (receipt.missing != null) 0 else self.core.config.timing.maximum_ack_delay_ms;
         const deadline = time.deadline(now_ms, delay);
         self.ack_deadline_ms = if (self.ack_deadline_ms) |current| @min(current, deadline) else deadline;
+    }
+    /// Stops taking in data until resumed, for an application that can't keep up. The sender backs off as it would
+    /// for a congested link, and nothing is lost. The idle timeout doesn't run meanwhile, but a disconnect goes
+    /// unnoticed too, so keep pauses short.
+    pub fn setReceivePaused(self: *Client, paused: bool) void {
+        if (paused) {
+            self.core.receive_paused = true;
+            return;
+        }
+        if (!self.core.receive_paused) return;
+        const missing = self.core.resumeReceive() orelse return;
+        if (self.closed) return;
+        self.queueReceipt(.{ .missing = missing }, time.nowMilliseconds(self.io)) catch return;
+        self.flushReceipts() catch {};
     }
     fn flushReceipts(self: *Client) !void {
         _ = try self.flushReceiptsUpTo(self.receipts.count());

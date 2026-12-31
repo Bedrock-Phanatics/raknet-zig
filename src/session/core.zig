@@ -7,6 +7,7 @@ const frame = @import("../protocol/frame.zig");
 const offline = @import("../protocol/offline.zig");
 const congestion = @import("../reliability/congestion.zig");
 const reassembly = @import("../reliability/reassembly.zig");
+const receive_window = @import("../reliability/receive_window.zig");
 const recovery = @import("../reliability/recovery.zig");
 const rtt = @import("../reliability/rtt.zig");
 const uint24 = @import("../util/uint24.zig");
@@ -250,6 +251,9 @@ pub const Core = struct {
     newest_sent: u32 = 0,
     close_deadline_ms: ?u64 = null,
     disconnect_queued: bool = false,
+    receive_paused: bool = false,
+    // What a pause has dropped so far, count unused until it ends
+    paused_range: ?receive_window.Gap = null,
     acknowledged_datagrams: u64 = 0,
     lost_datagrams: u64 = 0,
     retransmitted_datagrams: u64 = 0,
@@ -311,6 +315,27 @@ pub const Core = struct {
         self.transmitter_state.deinit();
         if (self.owns_ack_records) self.allocator.free(self.ack_records);
         self.* = undefined;
+    }
+
+    /// While paused, data datagrams are dropped before anything reads them, so the sender's own congestion control
+    /// slows it down. Acknowledgements still count.
+    pub fn dropPaused(self: *Core, wire: []const u8) bool {
+        if (!self.receive_paused or wire.len < 4 or wire[0] & 0xe0 != 0x80) return false;
+        const sequence = std.mem.readInt(u24, wire[1..4], .little);
+        if (self.paused_range) |*range| {
+            if (uint24.isNewer(sequence, range.last)) range.last = sequence;
+            if (uint24.isOlder(sequence, range.first)) range.first = sequence;
+        } else self.paused_range = .{ .first = sequence, .last = sequence, .count = 0 };
+        return true;
+    }
+
+    /// Ends a pause and returns what to ask for again, so the sender doesn't sit out its backed-off timeout first.
+    pub fn resumeReceive(self: *Core) ?receive_window.Gap {
+        self.receive_paused = false;
+        const range = self.paused_range orelse return null;
+        self.paused_range = null;
+        const count = @min(uint24.distance(range.first, range.last) + 1, @as(u32, @intCast(self.config.protocol.maximum_acknowledged_datagrams)), 1024);
+        return .{ .first = uint24.sub(range.last, count - 1), .last = range.last, .count = count };
     }
 
     /// Tells the other side it is over without waiting for room in the queue or the congestion window.

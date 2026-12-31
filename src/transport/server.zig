@@ -397,6 +397,20 @@ pub const Session = struct {
         self.ack_deadline_ms = if (self.ack_deadline_ms) |current| @min(current, deadline) else deadline;
         try self.schedule();
     }
+    /// Stops taking in data until resumed, for an application that can't keep up. The sender backs off as it would
+    /// for a congested link, and nothing is lost. Its idle timeout doesn't run meanwhile, but a disconnect goes
+    /// unnoticed too, so keep pauses short.
+    pub fn setReceivePaused(self: *Session, paused: bool) void {
+        if (paused) {
+            self.core.receive_paused = true;
+            return;
+        }
+        if (!self.core.receive_paused) return;
+        const missing = self.core.resumeReceive() orelse return;
+        if (self.state == .closed) return;
+        self.queueReceipt(.{ .missing = missing }, time.nowMilliseconds(self.socket.io)) catch return;
+        self.flushReceipts() catch {};
+    }
     fn flushReceipts(self: *Session) !void {
         _ = try self.flushReceiptsUpTo(self.receipts.count());
     }
@@ -905,6 +919,10 @@ pub const Listener = struct {
         if (session.state == .closed) {
             self.removeSession(key, callbacks);
             stats.rate_limited_or_dropped += 1;
+            return;
+        }
+        if (session.core.dropPaused(message.data)) {
+            session.last_seen_ms = now_ms;
             return;
         }
         session.scheduling_deferred = true;

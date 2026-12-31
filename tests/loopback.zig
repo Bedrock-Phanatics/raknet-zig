@@ -692,3 +692,72 @@ test "client readiness wakes on data and disconnect without polling" {
         try std.testing.expect(client.isClosed());
     }
 }
+
+test "a paused receiver slows the sender down and loses nothing" {
+    const message_count = 400;
+    const Side = struct {
+        session: ?*raknet.Session = null,
+        at_server: u32 = 0,
+        at_client: u32 = 0,
+
+        fn onConnect(raw: *anyopaque, session: *raknet.Session) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.session = session;
+        }
+        fn count(next: *u32, payload: raknet.BorrowedPayload) !void {
+            if (std.mem.readInt(u32, payload.bytes[1..5], .little) != next.*) return error.ApplicationFailure;
+            next.* += 1;
+        }
+        fn atServer(raw: *anyopaque, _: *raknet.Session, payload: raknet.BorrowedPayload) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try count(&self.at_server, payload);
+        }
+        fn atClient(raw: *anyopaque, payload: raknet.BorrowedPayload) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try count(&self.at_client, payload);
+        }
+        fn accept(self: *@This(), listener: *raknet.Server) !void {
+            while (self.session == null) _ = try listener.poll(.none, .{ .context = self, .connected = onConnect, .message = atServer });
+        }
+        fn pump(self: *@This(), listener: *raknet.Server, client: *Client) !void {
+            const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } };
+            _ = try listener.poll(wait, .{ .context = self, .connected = onConnect, .message = atServer });
+            _ = client.poll(wait, self, atClient) catch |err| if (err != error.Timeout) return err;
+        }
+    };
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var config: Config = .{};
+    config.session.maximum_queued_outbound_packets = 1024;
+    const listener = try raknet.Server.listen(std.testing.allocator, io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{ .config = config, .advertisement = "test" });
+    defer listener.destroy();
+    var side: Side = .{};
+    var task = try io.concurrent(Side.accept, .{ &side, listener });
+    defer task.cancel(io) catch {};
+    const client = try Client.connect(std.testing.allocator, io, listener.localAddress(), .{ .config = config });
+    defer client.destroy();
+    try task.await(io);
+    const session = side.session.?;
+
+    var payload: [700]u8 = @splat(0xfe);
+    for (0..3) |round| {
+        client.setReceivePaused(true);
+        session.setReceivePaused(true);
+        for (0..message_count) |i| {
+            std.mem.writeInt(u32, payload[1..5], @intCast(round * message_count + i), .little);
+            try session.send(&payload, .reliable_ordered, 0);
+            try client.send(&payload, .reliable_ordered, 0);
+        }
+        for (0..60) |_| try side.pump(listener, client);
+        try std.testing.expectEqual(round * message_count, side.at_client);
+        try std.testing.expectEqual(round * message_count, side.at_server);
+        client.setReceivePaused(false);
+        session.setReceivePaused(false);
+        const resumed = std.Io.Clock.awake.now(io);
+        while (side.at_client < (round + 1) * message_count or side.at_server < (round + 1) * message_count) {
+            try side.pump(listener, client);
+            if (resumed.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() > 5_000) return error.NeverResumed;
+        }
+    }
+}
