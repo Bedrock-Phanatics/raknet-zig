@@ -32,6 +32,7 @@ pub const Batch = struct {
     ack_values: []u32 = &.{},
     nack_values: []ack.Record = &.{},
     capacity: usize,
+    nack_capacity: usize,
     mtu: usize,
     maximum_sequences: usize,
     ack_count: usize = 0,
@@ -43,11 +44,14 @@ pub const Batch = struct {
     pub fn init(allocator: std.mem.Allocator, workspace: *Workspace, capacity: usize, mtu: usize, maximum_sequences: usize) !Batch {
         if (capacity == 0 or capacity > 65_535 or mtu < 8 or maximum_sequences == 0 or maximum_sequences > 0x800000) return error.InvalidConfiguration;
         const bounded_capacity = @min(capacity, (mtu - 3) / 4);
-        if (bounded_capacity < 2 or workspace.records.len < bounded_capacity or workspace.wire.len < mtu * 2) return error.InvalidConfiguration;
+        // A range takes seven bytes. ACKs only become ranges by merging values of four bytes each.
+        const nack_capacity = @min(capacity, (mtu - 3) / 7);
+        if (nack_capacity < 2 or workspace.records.len < bounded_capacity or workspace.wire.len < mtu * 2) return error.InvalidConfiguration;
         return .{
             .allocator = allocator,
             .workspace = workspace,
             .capacity = bounded_capacity,
+            .nack_capacity = nack_capacity,
             .mtu = mtu,
             .maximum_sequences = maximum_sequences,
         };
@@ -80,7 +84,7 @@ pub const Batch = struct {
             0;
         if (sequence_needed > self.maximum_sequences or
             self.ack_count + @intFromBool(receipt.acknowledge != null) > self.capacity or
-            self.nack_count + nack_needed > self.capacity or
+            self.nack_count + nack_needed > self.nack_capacity or
             sequence_needed > self.maximum_sequences -| self.nack_sequences) return error.ReceiptBatchFull;
         try self.reserve(u32, &self.ack_values, self.ack_count + @intFromBool(receipt.acknowledge != null));
         try self.reserve(ack.Record, &self.nack_values, self.nack_count + nack_needed);
@@ -274,4 +278,23 @@ fn checkBatchAllocationFailures(allocator: std.mem.Allocator) !void {
 
 test "receipt batch initialization handles every allocation failure" {
     try allocation_failures.check(checkBatchAllocationFailures);
+}
+
+test "a batch full of separate gaps still fits one datagram" {
+    const io = std.testing.io;
+    const address = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0");
+    var socket = try backend.Socket.bind(io, address, 1500);
+    defer socket.close();
+    var workspace = try Workspace.init(std.testing.allocator, 256, 548);
+    defer workspace.deinit();
+    var batch = try Batch.init(std.testing.allocator, &workspace, 256, 548, 4096);
+    defer batch.deinit();
+    var gaps: u32 = 0;
+    while (true) : (gaps += 1) {
+        const first = gaps * 4;
+        batch.append(.{ .acknowledge = first + 3, .missing = .{ .first = first, .last = first + 1, .count = 2 } }) catch break;
+    }
+    try std.testing.expect(gaps >= 70);
+    _ = try batch.flush(&socket, &socket.value.address, batch.count());
+    try std.testing.expect(batch.isEmpty());
 }

@@ -8,6 +8,9 @@ const allocation_failures = @import("../util/allocation_failures.zig");
 const none = std.math.maxInt(u32);
 const class_count = 5;
 const page_slots = 32;
+/// How far reliable messages may run ahead of the oldest one that isn't acknowledged yet. Other implementations
+/// give up on a connection beyond 2,048.
+pub const reliable_span = 2048;
 /// Buffers kept once everything is acknowledged. A larger burst is returned to the allocator.
 const idle_retained_bytes = 16 * 1024;
 
@@ -18,6 +21,7 @@ const Slot = struct {
     sequence: u32 = 0,
     block_index: u32 = none,
     data_len: u16 = 0,
+    messages: u16 = 0,
     sent_ms: u64 = 0,
     deadline_ms: u64 = 0,
     in_flight_bytes: u16 = 0,
@@ -72,6 +76,8 @@ pub const Recovery = struct {
     backed_off: bool = false,
     last_timeout_ms: u64 = 0,
     nack_budget: usize = std.math.maxInt(usize),
+    oldest_message: u32 = 0,
+    acknowledged_messages: std.StaticBitSet(reliable_span) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, maximum_entries: usize, maximum_bytes: usize, maximum_transmissions: u8, mtu: usize) !Recovery {
         const slab_bytes = std.math.mul(usize, maximum_entries, mtu) catch std.math.maxInt(usize);
@@ -116,6 +122,24 @@ pub const Recovery = struct {
 
     pub fn setReceipt(self: *Recovery, sequence: u32, id: u64) void {
         self.slotAt(@intCast(sequence % self.slot_count)).receipt = id;
+    }
+
+    /// Reliable messages in a tracked datagram. They have consecutive indexes from the one in its first frame.
+    pub fn setMessages(self: *Recovery, sequence: u32, count_: u16) void {
+        self.slotAt(@intCast(sequence % self.slot_count)).messages = count_;
+    }
+
+    fn acknowledgeMessages(self: *Recovery, slot: *const Slot) void {
+        if (slot.messages == 0) return;
+        const first = std.mem.readInt(u24, self.blocks[slot.block_index].data[7..10], .little);
+        for (0..slot.messages) |offset| {
+            const index = uint24.add(first, @intCast(offset));
+            if (uint24.distance(self.oldest_message, index) < reliable_span) self.acknowledged_messages.set(index % reliable_span);
+        }
+        while (self.acknowledged_messages.isSet(self.oldest_message % reliable_span)) {
+            self.acknowledged_messages.unset(self.oldest_message % reliable_span);
+            self.oldest_message = uint24.add(self.oldest_message, 1);
+        }
     }
 
     fn slotAt(self: *const Recovery, index: u32) *Slot {
@@ -452,6 +476,7 @@ pub const Recovery = struct {
         if (slot.transmissions == 1 or (original and slot.transmissions == 2)) {
             result.rtt_sample_ms = @max(result.rtt_sample_ms orelse 0, time.elapsed(now_ms, slot.sent_ms));
         }
+        self.acknowledgeMessages(slot);
         if (notify) |callback| if (slot.receipt != 0) callback(context.?, slot.receipt);
         self.removeSlot(slot_index);
     }

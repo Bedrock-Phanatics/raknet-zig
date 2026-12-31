@@ -90,16 +90,16 @@ pub const Handler = struct {
         const request = offline.decodeUnconnectedPing(datagram) catch return .drop;
         const response_size = 35 + self.advertisement.len;
         const cost: u32 = @intCast(@min(@as(usize, std.math.maxInt(u32)), (response_size + datagram.len - 1) / datagram.len));
-        if (!self.limiter.allow(source_key, @max(cost, 1), now_ms)) return .drop;
+        if (!self.limiter.allow(.query, source_key, @max(cost, 1), now_ms)) return .drop;
         const response = offline.encodeUnconnectedPong(request.time, self.server_guid, self.advertisement, output) catch return .drop;
         return .{ .response = response };
     }
 
     fn request1(self: *Handler, datagram: []const u8, endpoint: []const u8, source_key: u64, epoch: u64, now_ms: u64, output: []u8) Action {
         self.counters.open_connection_requests_1 += 1;
-        if (!self.limiter.allow(source_key, 1, now_ms)) return self.reject();
         // A larger probe still proves the path can carry the maximum.
         const request = offline.decodeOpenConnectionRequest1(datagram, self.minimum_mtu, std.math.maxInt(u16)) catch return self.reject();
+        if (!self.limiter.allow(.probe, source_key, 1, now_ms)) return self.reject();
         if (!self.accepts(request.protocol_version)) {
             const response = offline.encodeIncompatibleProtocol(self.protocol_version, self.server_guid, output) catch return .drop;
             return .{ .response = response };
@@ -112,9 +112,10 @@ pub const Handler = struct {
 
     fn request2(self: *Handler, datagram: []const u8, remote: offline.Address, endpoint: []const u8, source_key: u64, epoch: u64, now_ms: u64, output: []u8) Action {
         self.counters.open_connection_requests_2 += 1;
-        if (!self.limiter.allow(source_key, 1, now_ms)) return self.reject();
         const request = offline.decodeOpenConnectionRequest2(datagram, true, self.minimum_mtu, self.maximum_mtu) catch return self.reject();
         const version = self.cookieVersion(request.cookie.?, endpoint, epoch) orelse return self.reject();
+        // Only counted once the cookie holds, so spoofed requests can't use up the allowance.
+        if (!self.limiter.allow(.open, source_key, 1, now_ms)) return self.reject();
         const response = offline.encodeOpenConnectionReply2(self.server_guid, remote, request.mtu, output) catch return .drop;
         return .{ .accepted = .{ .response = response, .client_guid = request.client_guid, .mtu = request.mtu, .protocol_version = version, .server_address = request.server_address } };
     }

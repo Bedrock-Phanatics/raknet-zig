@@ -63,6 +63,12 @@ const DeliveryBridge = struct {
     now_ms: u64,
     connected: bool = false,
 
+    fn establish(self: *DeliveryBridge) receiver.DeliveryError!void {
+        self.session.state = .connected;
+        self.connected = true;
+        self.callbacks.connected(self.callbacks.context, self.session) catch return error.ApplicationFailure;
+    }
+
     fn deliver(raw: *anyopaque, payload: receiver.BorrowedPayload) receiver.DeliveryError!void {
         const self: *DeliveryBridge = @ptrCast(@alignCast(raw));
         if (self.session.state == .closed) return;
@@ -83,11 +89,7 @@ const DeliveryBridge = struct {
                 self.session.sendControl(accepted, .reliable_ordered, self.now_ms) catch |err| return core_mod.deliverySendFailure(err);
             },
             .new_incoming_connection => {
-                if (self.session.state == .connecting and self.session.connection_requested) {
-                    self.session.state = .connected;
-                    self.connected = true;
-                    self.callbacks.connected(self.callbacks.context, self.session) catch return error.ApplicationFailure;
-                }
+                if (self.session.state == .connecting and self.session.connection_requested) try self.establish();
             },
             .disconnect => self.session.state = .closed,
             .detect_lost_connections => {
@@ -96,6 +98,9 @@ const DeliveryBridge = struct {
                 self.session.sendControl(ping, .reliable, self.now_ms) catch |err| return core_mod.deliverySendFailure(err);
             },
             .user => |user| {
+                // Clients only send this once they were accepted, so their confirmation is just late. Dropping the
+                // message instead would lose it for good, as it has been received and will be acknowledged.
+                if (self.session.state == .connecting and self.session.connection_requested) try self.establish();
                 if (self.session.state == .connected) {
                     self.callbacks.message(self.callbacks.context, self.session, .init(user)) catch return error.ApplicationFailure;
                 }
@@ -200,6 +205,9 @@ pub const Session = struct {
     scheduling_deferred: bool = false,
     scheduling_dirty: bool = false,
     deadlines: *deadline_queue.Queue,
+    timer: deadline_queue.Node,
+    /// Counts what this session holds of the listener's budget.
+    memory: QuotaAllocator,
     client_guid: u64,
     /// RakNet version from the client's handshake.
     protocol_version: u8 = 11,
@@ -228,9 +236,11 @@ pub const Session = struct {
         const self = try allocator.create(Session);
         errdefer allocator.destroy(self);
         const overhead = net_address.ipUdpOverhead(address);
-        var core = try core_mod.Core.initShared(allocator, mtu, config, overhead, shared.ack_records);
+        self.memory = .init(allocator, std.math.maxInt(usize));
+        const counted = self.memory.allocator();
+        var core = try core_mod.Core.initShared(counted, mtu, config, overhead, shared.ack_records);
         errdefer core.deinit();
-        var receipts = try receipt_batch.Batch.init(allocator, &shared.receipts, config.batching.maximum_ack_records, mtu - overhead, config.protocol.maximum_acknowledged_datagrams);
+        var receipts = try receipt_batch.Batch.init(counted, &shared.receipts, config.batching.maximum_ack_records, mtu - overhead, config.protocol.maximum_acknowledged_datagrams);
         errdefer receipts.deinit();
         self.* = .{
             .allocator = allocator,
@@ -241,6 +251,8 @@ pub const Session = struct {
             .scratch = shared.wire[0..core.transmitter_state.datagramMtu()],
             .receipts = receipts,
             .deadlines = deadlines,
+            .timer = .{ .key = key },
+            .memory = self.memory,
             .client_guid = client_guid,
             .mtu = mtu,
             .last_seen_ms = now_ms,
@@ -304,6 +316,10 @@ pub const Session = struct {
             .pending => {},
             .flush => _ = try self.flushQueuedAt(now_ms),
             .done => self.closeAt(now_ms),
+            .timed_out => {
+                self.sayFarewell();
+                self.closeAt(now_ms);
+            },
         }
     }
     pub fn send(self: *Session, payload: []const u8, reliability: frame.Reliability, channel: u8) !void {
@@ -331,7 +347,7 @@ pub const Session = struct {
             return err;
         };
         errdefer if (receipt) {
-            _ = self.core.send_receipts.remove(handle.id);
+            _ = self.core.send_receipts.swapRemove(handle.id);
         };
         const now_ms = time.nowMilliseconds(self.socket.io);
         self.outbound_deadline_ms = now_ms;
@@ -432,7 +448,7 @@ pub const Session = struct {
         if (self.core.nextRetransmissionDeadline()) |retransmission| deadline = @min(deadline, retransmission);
         if (self.core.nextSplitDeadline()) |split| deadline = @min(deadline, split);
         if (self.core.close_deadline_ms) |close_deadline| deadline = @min(deadline, close_deadline);
-        try self.deadlines.upsert(self.key, deadline);
+        try self.deadlines.upsert(&self.timer, deadline);
     }
     fn processDueTimers(self: *Session, now_ms: u64, maximum_work: usize, bridge: *DeliveryBridge) !usize {
         var remaining = maximum_work;
@@ -491,9 +507,16 @@ pub const Session = struct {
     fn closeAt(self: *Session, now_ms: u64) void {
         self.state = .closed;
         self.core.failSendReceipts();
-        self.deadlines.upsert(self.key, now_ms) catch {};
+        self.deadlines.upsert(&self.timer, now_ms) catch {};
     }
 };
+
+// std.HashMap leaves a tombstone for every removed key, so lookups get slower with each player that has left.
+const SessionMap = std.array_hash_map.Auto(EndpointKey, *Session);
+
+/// Memory in use, in eighths of the budget, from which the session holding most may be closed.
+const pressure_eighths = 7;
+const pressure_interval_ms = 100;
 
 pub const Listener = struct {
     allocator: std.mem.Allocator,
@@ -501,7 +524,7 @@ pub const Listener = struct {
     config: Config,
     socket: backend.Socket,
     session_quota: QuotaAllocator,
-    sessions: std.AutoHashMapUnmanaged(EndpointKey, *Session) = .empty,
+    sessions: SessionMap = .empty,
     deadlines: deadline_queue.Queue,
     advertisement: []u8,
     rate_entries: []rate.Entry,
@@ -528,6 +551,7 @@ pub const Listener = struct {
     closed_socket: ?struct { address: std.Io.net.IpAddress, buffers: backend.BufferSizes, traffic: backend.Traffic } = null,
     handshake_timeout_ms: u32,
     shared: SharedScratch,
+    pressure_check_ms: u64 = 0,
     timer_visits: u64 = 0,
     timer_lateness_ms: u64 = 0,
     maximum_timer_lateness_ms: u64 = 0,
@@ -620,9 +644,8 @@ pub const Listener = struct {
     pub fn statistics(self: *const Listener) ListenerStatistics {
         var totals = self.retired;
         var recovery_bytes: usize = 0;
-        var iterator = self.sessions.valueIterator();
-        while (iterator.next()) |session| {
-            const stats = session.*.statistics();
+        for (self.sessions.values()) |session| {
+            const stats = session.statistics();
             totals.add(stats);
             recovery_bytes += stats.recovery_payload_bytes;
         }
@@ -661,7 +684,7 @@ pub const Listener = struct {
         if (data.len == 0) return error.EmptyPayload;
         if (data.len > self.config.protocol.maximum_mtu - net_address.ipUdpOverhead(remote)) return error.DatagramTooLarge;
         const cost: u32 = @intCast(1 + (data.len - 1) / 64);
-        if (!self.limiter.allow(self.sourceKey(endpointKey(remote)), cost, time.nowMilliseconds(self.io))) return error.RateLimited;
+        if (!self.limiter.allow(.query, self.sourceKey(endpointKey(remote)), cost, time.nowMilliseconds(self.io))) return error.RateLimited;
         try self.socket.send(remote, data);
     }
     pub fn lookupSession(self: *Listener, handle: SessionHandle) ?*Session {
@@ -675,33 +698,29 @@ pub const Listener = struct {
     pub fn beginShutdown(self: *Listener) void {
         if (self.closed) return;
         self.stopAccepting();
-        var iterator = self.sessions.valueIterator();
-        while (iterator.next()) |value| value.*.close();
+        for (self.sessions.values()) |session| session.close();
     }
     pub fn closeWithCallbacks(self: *Listener, callbacks: Callbacks) void {
         if (self.closed) return;
         self.stopAccepting();
         while (self.sessions.count() != 0) {
-            var iterator = self.sessions.keyIterator();
-            const key = iterator.next().?.*;
-            self.sessions.get(key).?.closeNow();
-            self.removeSession(key, callbacks);
+            const session = self.sessions.values()[self.sessions.count() - 1];
+            session.closeNow();
+            self.removeSession(session.key, callbacks);
         }
         self.close();
     }
     /// Cancel or await pending waitReadable() calls first.
     pub fn close(self: *Listener) void {
         if (self.closed) return;
-        var iterator = self.sessions.valueIterator();
-        while (iterator.next()) |session| session.*.closeNow();
+        for (self.sessions.values()) |session| session.closeNow();
         self.closed_socket = .{ .address = self.socket.value.address, .buffers = self.socket.kernelBufferSizes(), .traffic = self.socket.traffic };
         self.closed = true;
         self.socket.close();
     }
     pub fn destroy(self: *Listener) void {
         self.close();
-        var iterator = self.sessions.valueIterator();
-        while (iterator.next()) |session| session.*.destroy();
+        for (self.sessions.values()) |session| session.destroy();
         self.sessions.deinit(self.session_quota.allocator());
         std.debug.assert(self.session_quota.used_bytes == 0);
         self.deadlines.deinit();
@@ -984,7 +1003,23 @@ pub const Listener = struct {
         }
     }
 
+    // Close to the budget, the next allocation would fail for whichever session needs it. Only one holding more than
+    // an equal share is to blame, so end the largest of those first.
+    fn relievePressure(self: *Listener, now_ms: u64, callbacks: Callbacks, stats: *PollStats) void {
+        const quota = &self.session_quota;
+        if (quota.used_bytes < quota.maximum_bytes / 8 * pressure_eighths or now_ms < self.pressure_check_ms) return;
+        var largest: ?*Session = null;
+        var largest_bytes = quota.maximum_bytes / @max(1, self.sessions.count());
+        for (self.sessions.values()) |session| if (session.memory.used_bytes > largest_bytes) {
+            largest_bytes = session.memory.used_bytes;
+            largest = session;
+        };
+        if (largest) |session| return self.endSession(session, .resource, callbacks, stats);
+        self.pressure_check_ms = now_ms +| pressure_interval_ms;
+    }
+
     fn processTimersInto(self: *Listener, now_ms: u64, callbacks: Callbacks, stats: *PollStats, maximum_work: usize) void {
+        self.relievePressure(now_ms, callbacks, stats);
         if (maximum_work == 0) return;
         var due_count: usize = 0;
         while (due_count < @min(self.timer_entries.len, maximum_work)) : (due_count += 1) {
@@ -1050,7 +1085,10 @@ pub const Listener = struct {
 
     fn sourceKey(self: *const Listener, endpoint: EndpointKey) u64 {
         var source = endpoint;
-        @memset(source[17..19], 0);
+        @memset(source[17..], 0);
+        // Whoever has one IPv6 address usually has all of its /64. IPv4 clients of a dual-stack socket keep theirs.
+        const mapped_ipv4 = std.mem.allEqual(u8, source[1..11], 0) and source[11] == 0xff and source[12] == 0xff;
+        if (source[0] == 6 and !mapped_ipv4) @memset(source[9..17], 0);
         return std.hash.Wyhash.hash(self.source_secret, &source);
     }
 
@@ -1063,8 +1101,8 @@ pub const Listener = struct {
     }
 
     fn removeSession(self: *Listener, key: EndpointKey, callbacks: Callbacks) void {
-        _ = self.deadlines.remove(key);
-        const removed = self.sessions.fetchRemove(key) orelse return;
+        const removed = self.sessions.fetchSwapRemove(key) orelse return;
+        _ = self.deadlines.remove(&removed.value.timer);
         removed.value.state = .closed;
         removed.value.core.failSendReceipts();
         self.retired.add(removed.value.statistics());
@@ -1212,7 +1250,7 @@ test "listener answers an offline ping over loopback" {
     const Sender = struct {
         socket: *backend.Socket,
         destination: std.Io.net.IpAddress,
-        fn emit(raw: *anyopaque, _: u32, _: bool, wire: []const u8) transmitter_mod.EmitError!void {
+        fn emit(raw: *anyopaque, _: u32, _: u16, wire: []const u8) transmitter_mod.EmitError!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.socket.send(self.destination, wire) catch return error.TransportFailure;
         }
@@ -1365,6 +1403,66 @@ test "connected traffic requires a connection request first" {
     try DeliveryBridge.deliver(&bridge, .{ .bytes = incoming });
     try std.testing.expectEqual(State.connecting, session.state);
     try std.testing.expectEqual(@as(usize, 0), peer.connected);
+}
+
+test "a message that overtakes the end of the handshake still arrives" {
+    const listener = try Listener.listen(std.testing.allocator, std.testing.io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{ .advertisement = "test" });
+    defer listener.destroy();
+    var peer = try HandshakePeer.init(listener);
+    defer peer.socket.close();
+    const session = try peer.open(11, 1);
+    var received: usize = 0;
+    const Count = struct {
+        fn connected(_: *anyopaque, _: *Session) !void {}
+        fn message(raw: *anyopaque, _: *Session, _: receiver.BorrowedPayload) !void {
+            const count: *usize = @ptrCast(@alignCast(raw));
+            count.* += 1;
+        }
+    };
+    var bridge: DeliveryBridge = .{ .callbacks = .{ .context = &received, .connected = Count.connected, .message = Count.message }, .session = session, .now_ms = time.nowMilliseconds(std.testing.io) };
+    try DeliveryBridge.deliver(&bridge, .{ .bytes = "\xfeearly" });
+    try std.testing.expectEqual(@as(usize, 0), received);
+    session.connection_requested = true;
+    try DeliveryBridge.deliver(&bridge, .{ .bytes = "\xfefirst" });
+    try std.testing.expect(bridge.connected and session.isConnected());
+    try std.testing.expectEqual(@as(usize, 1), received);
+}
+
+test "clients are limited per IPv4 address and per IPv6 network" {
+    const listener = try Listener.listen(std.testing.allocator, std.testing.io, try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0"), .{ .advertisement = "test" });
+    defer listener.destroy();
+    const Source = struct {
+        fn key(owner: *const Listener, text: []const u8) !u64 {
+            return owner.sourceKey(endpointKey(try std.Io.net.IpAddress.parseLiteral(text)));
+        }
+    };
+    try std.testing.expectEqual(try Source.key(listener, "[2001:db8:1:2::1]:1"), try Source.key(listener, "[2001:db8:1:2:ffff::9]:2"));
+    try std.testing.expect(try Source.key(listener, "[2001:db8:1:2::1]:1") != try Source.key(listener, "[2001:db8:1:3::1]:1"));
+    try std.testing.expect(try Source.key(listener, "[::ffff:192.0.2.1]:1") != try Source.key(listener, "[::ffff:192.0.2.2]:1"));
+    try std.testing.expect(try Source.key(listener, "192.0.2.1:1") != try Source.key(listener, "192.0.2.2:1"));
+}
+
+test "the session hoarding memory is closed before others run out" {
+    const io = std.testing.io;
+    const address = try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0");
+    const listener = try Listener.listen(std.testing.allocator, io, address, .{ .advertisement = "test", .maximum_session_memory_bytes = 1 << 20 });
+    defer listener.destroy();
+    var harness: CloseHarness = .{};
+    var peers: [4]backend.Socket = undefined;
+    for (&peers) |*peer| {
+        peer.* = try backend.Socket.bind(io, address, 576);
+        _ = try CloseHarness.open(listener, peer);
+    }
+    defer for (&peers) |*peer| peer.close();
+    const hoarder = listener.sessions.get(endpointKey(peers[1].value.address)).?;
+    const handle = hoarder.sessionHandle();
+    const payload: [1200]u8 = @splat(1);
+    var index: u32 = 1;
+    while (listener.session_quota.used_bytes < (1 << 20) / 8 * 7) : (index += 1) _ = try hoarder.core.receiver_state.ordered.push(0, index, &payload);
+    const stats = try listener.processTimers(time.nowMilliseconds(io), harness.callbacks());
+    try std.testing.expectEqual(@as(usize, 1), stats.resource_failures);
+    try std.testing.expectEqual(@as(usize, 3), listener.sessions.count());
+    try std.testing.expect(listener.lookupSession(handle) == null);
 }
 
 test "malformed datagrams do not end the turn for other peers" {
@@ -1544,8 +1642,8 @@ test "host filtering blocks before parsing and raw replies remain bounded" {
     try std.testing.expectEqual(listener.sourceKey(endpointKey(peer.value.address)), listener.sourceKey(endpointKey(changed_port)));
     const source = listener.sourceKey(endpointKey(changed_port));
     const now = time.nowMilliseconds(listener.io);
-    try std.testing.expect(listener.limiter.allow(source, 1, now));
-    try std.testing.expect(!listener.limiter.allow(source, 1, now));
+    try std.testing.expect(listener.limiter.allow(.query, source, 1, now));
+    try std.testing.expect(!listener.limiter.allow(.query, source, 1, now));
     try std.testing.expectError(error.RateLimited, listener.sendRaw(changed_port, "raw"));
     const v6a = try std.Io.net.IpAddress.parseLiteral("[::1]:1");
     const v6b = try std.Io.net.IpAddress.parseLiteral("[::1]:2");
@@ -1778,7 +1876,7 @@ test "remote disconnect during a local close removes the session promptly" {
     const Collector = struct {
         wire: [576]u8 = undefined,
         len: usize = 0,
-        fn emit(raw: *anyopaque, _: u32, _: bool, wire: []const u8) transmitter_mod.EmitError!void {
+        fn emit(raw: *anyopaque, _: u32, _: u16, wire: []const u8) transmitter_mod.EmitError!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             @memcpy(self.wire[0..wire.len], wire);
             self.len = wire.len;
@@ -1844,7 +1942,7 @@ test "incoming callback sends and receipts update the global deadline once" {
         fn message(_: *anyopaque, target: *Session, payload: receiver.BorrowedPayload) error{ApplicationFailure}!void {
             _ = target.queueSend(payload.bytes, .reliable_ordered, 0) catch return error.ApplicationFailure;
         }
-        fn emit(raw: *anyopaque, _: u32, _: bool, wire: []const u8) transmitter_mod.EmitError!void {
+        fn emit(raw: *anyopaque, _: u32, _: u16, wire: []const u8) transmitter_mod.EmitError!void {
             const bytes: *std.ArrayList(u8) = @ptrCast(@alignCast(raw));
             bytes.appendSlice(std.testing.allocator, wire) catch return error.OutOfMemory;
         }

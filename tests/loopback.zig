@@ -278,8 +278,7 @@ test "client and server complete a real loopback handshake" {
     }
     try std.testing.expectEqualStrings("\xfequeued", harness.message_data[0..harness.message_len]);
 
-    var session_iterator = listener.sessions.valueIterator();
-    const session = session_iterator.next().?.*;
+    const session = listener.sessions.values()[0];
     _ = try session.queueSend("\xfeworld", .reliable_ordered, 0);
     const server_outbound_deadline = session.outbound_deadline_ms.?;
     try std.testing.expectEqual(server_outbound_deadline, listener.nextDeadline().?);

@@ -18,9 +18,10 @@ pub const ProtocolLimits = struct {
         if (self.maximum_datagram_size < self.maximum_mtu or self.maximum_datagram_size > 65_507) return error.InvalidConfiguration;
         if (self.maximum_frame_payload == 0 or self.maximum_frame_payload > self.maximum_split_bytes) return error.InvalidConfiguration;
         if (self.maximum_acknowledged_datagrams == 0 or self.maximum_acknowledged_datagrams > 0x800000) return error.InvalidConfiguration;
-        if (self.receive_window == 0 or self.receive_window > 0x7fffff) return error.InvalidConfiguration;
+        // Indexes wrap at 2^24 and are mapped to slots by remainder, so any other size mixes them up at the wrap.
+        if (@popCount(self.receive_window) != 1 or self.receive_window > 0x400000) return error.InvalidConfiguration;
         if (self.maximum_datagram_gap < self.receive_window or self.maximum_datagram_gap >= 0x800000) return error.InvalidConfiguration;
-        if (self.reliable_window == 0 or self.reliable_window > 0x7fffff) return error.InvalidConfiguration;
+        if (@popCount(self.reliable_window) != 1 or self.reliable_window > 0x400000) return error.InvalidConfiguration;
         if (self.maximum_order_channels == 0 or self.maximum_order_channels > 256) return error.InvalidConfiguration;
         if (self.maximum_split_parts < 2 or self.maximum_split_bytes == 0) return error.InvalidConfiguration;
     }
@@ -103,6 +104,7 @@ pub const Config = struct {
         try self.listener.validate();
         try self.timing.validate();
         try self.batching.validate();
+        if (self.session.maximum_recovery_bytes < self.protocol.maximum_mtu) return error.InvalidConfiguration;
         if (self.session.maximum_split_bytes_per_connection < self.protocol.maximum_split_bytes) return error.InvalidConfiguration;
         if (self.session.maximum_split_parts_per_connection < self.protocol.maximum_split_parts) return error.InvalidConfiguration;
     }
@@ -120,8 +122,20 @@ test "default configuration is internally consistent" {
     bad.timing.maximum_ack_delay_ms = 11;
     try std.testing.expectError(error.InvalidConfiguration, bad.validate());
     bad = .{};
-    bad.session.maximum_recovery_bytes = 0;
+    bad.session.maximum_recovery_bytes = bad.protocol.maximum_mtu - 1;
     try std.testing.expectError(error.InvalidConfiguration, bad.validate());
+    bad = .{};
+    bad.session.maximum_nack_retransmissions_per_second = 0;
+    try std.testing.expectError(error.InvalidConfiguration, bad.validate());
+    for ([_]usize{ 0, 3000, 0x800000 }) |window| {
+        bad = .{};
+        bad.protocol.maximum_datagram_gap = 0x7fffff;
+        bad.protocol.receive_window = window;
+        try std.testing.expectError(error.InvalidConfiguration, bad.validate());
+        bad = .{};
+        bad.protocol.reliable_window = window;
+        try std.testing.expectError(error.InvalidConfiguration, bad.validate());
+    }
     bad = .{};
     bad.session.maximum_split_bytes_per_connection = bad.protocol.maximum_split_bytes - 1;
     try std.testing.expectError(error.InvalidConfiguration, bad.validate());

@@ -257,7 +257,8 @@ pub const Receiver = struct {
             const channel = value.order_channel.?;
             if (channel >= self.sequenced.len) return error.InvalidOrderChannel;
             try self.commitReliable(value.reliable_index);
-            if (!self.sequenced[channel].accept(value.sequence_index.?)) return 0;
+            if (uint24.isOlder(value.order_index.?, try self.ordered.expectedIndex(channel))) return 0;
+            if (!self.sequenced[channel].accept(value.order_index.?, value.sequence_index.?)) return 0;
             try deliverPayload(context, payload, deliver);
             return 1;
         }

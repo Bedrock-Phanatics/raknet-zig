@@ -87,6 +87,7 @@ fn exercise(input: []const u8) !void {
             else => if (core.recovery_state.count() == 0 and core.outbound_state.countAll() == 0) {
                 core.transmitter_state.datagram_sequence = 0xfffff0;
                 core.transmitter_state.reliable_index = 0xfffff0;
+                core.recovery_state.oldest_message = 0xfffff0;
                 core.transmitter_state.channels[0].order = 0xfffff0;
             },
         }

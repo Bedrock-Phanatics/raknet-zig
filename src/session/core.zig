@@ -50,7 +50,8 @@ pub const Incoming = union(enum) {
     nack_marked: usize,
 };
 
-pub const CloseStep = enum { pending, flush, done };
+/// timed_out means the other side may not know, because its disconnect never went out or was never acknowledged.
+pub const CloseStep = enum { pending, flush, done, timed_out };
 
 pub const ProcessedIncoming = struct {
     incoming: Incoming,
@@ -95,8 +96,11 @@ const ReceiptState = struct { remaining: usize, outcome: ?@FieldType(SendReceipt
 pub const CancelResult = enum { canceled, not_found, in_progress };
 const QueuedMessages = struct {
     iterator: outbound_queue.Iterator,
+    remaining: usize = std.math.maxInt(usize),
 
     pub fn next(self: *@This()) ?transmitter.PackedMessage {
+        if (self.remaining == 0) return null;
+        self.remaining -= 1;
         const message = self.iterator.next() orelse return null;
         if (message.receipt) return null;
         return .{
@@ -245,7 +249,8 @@ pub const Core = struct {
     ack_records: []ack.Record,
     owns_ack_records: bool,
     send_owner: u64,
-    send_receipts: std.AutoHashMapUnmanaged(outbound_queue.Id, ReceiptState) = .empty,
+    // Unlike std.HashMap it doesn't slow down with every removed id.
+    send_receipts: std.array_hash_map.Auto(outbound_queue.Id, ReceiptState) = .empty,
     emitting_receipt: ?outbound_queue.Id = null,
     terminal_send_failure: bool = false,
     newest_sent: u32 = 0,
@@ -385,7 +390,7 @@ pub const Core = struct {
         if (wire_bytes > self.congestion_state.available()) return error.CongestionWindowFull;
         if (reliability.hasReliableIndex()) {
             const fragments = try self.transmitter_state.fragmentCount(payload.len, reliability, channel);
-            if (self.recoverySlots(fragments, now_ms) < fragments) return error.CongestionWindowFull;
+            if (self.sendRoom(fragments, now_ms) < fragments) return error.CongestionWindowFull;
         }
         var packetization = try self.transmitter_state.beginPacketization(payload.len, reliability, channel);
         const sent = try self.sendAvailable(&packetization, payload, scratch, std.math.maxInt(usize), now_ms, context, emit);
@@ -414,10 +419,14 @@ pub const Core = struct {
             user_context: *anyopaque,
             user_emit: SendFn,
             now_ms: u64,
-            fn forward(raw: *anyopaque, sequence: u32, reliable: bool, wire: []const u8) transmitter.EmitError!void {
+            fn forward(raw: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) transmitter.EmitError!void {
                 const bridge: *@This() = @ptrCast(@alignCast(raw));
                 const previous_newest = bridge.core.newest_sent;
-                if (reliable) try bridge.core.trackSent(sequence, wire, wire.len, bridge.now_ms);
+                const reliable = reliable_messages != 0;
+                if (reliable) {
+                    try bridge.core.trackSent(sequence, wire, wire.len, bridge.now_ms);
+                    bridge.core.recovery_state.setMessages(sequence, reliable_messages);
+                }
                 bridge.user_emit(bridge.user_context, wire) catch |err| {
                     if (reliable) bridge.core.rollbackSent(sequence, previous_newest);
                     return err;
@@ -426,7 +435,7 @@ pub const Core = struct {
         };
         var bridge: Bridge = .{ .core = self, .user_context = context, .user_emit = emit, .now_ms = now_ms };
         const datagrams = if (packetization.reliability.hasReliableIndex())
-            self.recoverySlots(@min(maximum_datagrams, packetization.fragment_count - packetization.next_fragment), now_ms)
+            self.sendRoom(@min(maximum_datagrams, packetization.fragment_count - packetization.next_fragment), now_ms)
         else
             maximum_datagrams;
         const available = std.math.cast(usize, self.congestion_state.available()) orelse std.math.maxInt(usize);
@@ -442,10 +451,14 @@ pub const Core = struct {
             user_context: *anyopaque,
             user_emit: SendFn,
             now_ms: u64,
-            fn forward(raw: *anyopaque, sequence: u32, reliable: bool, wire: []const u8) transmitter.EmitError!void {
+            fn forward(raw: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) transmitter.EmitError!void {
                 const bridge: *@This() = @ptrCast(@alignCast(raw));
                 const previous_newest = bridge.core.newest_sent;
-                if (reliable) try bridge.core.trackSent(sequence, wire, wire.len, bridge.now_ms);
+                const reliable = reliable_messages != 0;
+                if (reliable) {
+                    try bridge.core.trackSent(sequence, wire, wire.len, bridge.now_ms);
+                    bridge.core.recovery_state.setMessages(sequence, reliable_messages);
+                }
                 bridge.user_emit(bridge.user_context, wire) catch |err| {
                     if (reliable) bridge.core.rollbackSent(sequence, previous_newest);
                     return err;
@@ -453,10 +466,10 @@ pub const Core = struct {
             }
         };
         var bridge: Bridge = .{ .core = self, .user_context = context, .user_emit = emit, .now_ms = now_ms };
-        if (self.recoverySlots(1, now_ms) == 0) return .{};
+        if (self.sendRoom(1, now_ms) == 0) return .{};
         const available = std.math.cast(usize, self.congestion_state.available()) orelse std.math.maxInt(usize);
         return self.transmitter_state.pack(
-            QueuedMessages{ .iterator = self.outbound_state.iterator(lane) },
+            QueuedMessages{ .iterator = self.outbound_state.iterator(lane), .remaining = self.reliableRoom() },
             scratch,
             available,
             &bridge,
@@ -487,15 +500,14 @@ pub const Core = struct {
         while (iterator.next()) |entry| {
             const outcome = entry.value_ptr.outcome orelse continue;
             const id = entry.key_ptr.*;
-            _ = self.send_receipts.remove(id);
+            _ = self.send_receipts.swapRemove(id);
             return .{ .handle = .{ .id = id, .owner = self.send_owner }, .outcome = outcome };
         }
         return null;
     }
 
     pub fn failSendReceipts(self: *Core) void {
-        var iterator = self.send_receipts.valueIterator();
-        while (iterator.next()) |state| if (state.outcome == null) {
+        for (self.send_receipts.values()) |*state| if (state.outcome == null) {
             state.outcome = .failed;
         };
     }
@@ -631,7 +643,7 @@ pub const Core = struct {
             self.outbound_state.clear();
             self.outbound_packetization = @splat(null);
             self.congestion_state.cancel(self.congestion_state.in_flight);
-            return .done;
+            return .timed_out;
         }
         if (self.outbound_state.countAll() != 0 or self.recovery_state.count() != 0) return .pending;
         if (self.disconnect_queued) return .done;
@@ -640,14 +652,23 @@ pub const Core = struct {
         return .flush;
     }
 
-    fn recoverySlots(self: *Core, needed: usize, now_ms: u64) usize {
+    /// Reliable messages that may still be sent before the oldest unacknowledged one has to arrive. Going further
+    /// would leave the other side's window, which ends the connection.
+    fn reliableRoom(self: *const Core) usize {
+        const limit = @min(self.config.protocol.reliable_window, recovery.reliable_span);
+        return limit -| uint24.distance(self.recovery_state.oldest_message, self.transmitter_state.reliable_index);
+    }
+
+    /// How many of the needed datagrams, each with at least one reliable message, can go out now.
+    fn sendRoom(self: *Core, needed: usize, now_ms: u64) usize {
         const first = self.transmitter_state.datagram_sequence;
         const free = self.recovery_state.freeSlots(first, needed);
         if (free < needed and self.recovery_state.expedite(first, free, now_ms)) {
             self.lost_datagrams +|= 1;
             self.congestion_state.lost(self.newest_sent);
         }
-        return free;
+        const free_bytes = self.config.session.maximum_recovery_bytes -| self.recovery_state.payloadBytes();
+        return @min(free, free_bytes / self.transmitter_state.datagramMtu(), self.reliableRoom());
     }
 
     /// Copies wire data so the caller can reuse its buffer.
@@ -869,7 +890,7 @@ test "receipt limits cancellation shutdown and untracked packing are independent
     try std.testing.expectError(error.SendReceiptQueueFull, core.enqueueWithReceipt("d", .reliable, 0));
     try std.testing.expectError(error.UnsupportedReceiptReliability, core.enqueueWithReceipt("d", .unreliable, 0));
     core.beginClose(0);
-    try std.testing.expectEqual(.done, try core.advanceClose(config.timing.shutdown_timeout_ms));
+    try std.testing.expectEqual(.timed_out, try core.advanceClose(config.timing.shutdown_timeout_ms));
     var completed: usize = 0;
     while (core.pollSendReceipt()) |receipt| {
         const expected: @FieldType(SendReceipt, "outcome") = if (receipt.handle.id == canceled.id) .canceled else if (receipt.handle.id == sent.id) .acknowledged else blk: {
@@ -880,7 +901,7 @@ test "receipt limits cancellation shutdown and untracked packing are independent
         completed += 1;
     }
     try std.testing.expectEqual(@as(usize, 3), completed);
-    try std.testing.expectEqual(@as(u32, 0), core.send_receipts.count());
+    try std.testing.expectEqual(@as(usize, 0), core.send_receipts.count());
 }
 
 fn checkReceiptAllocationFailures(allocator: std.mem.Allocator) !void {
@@ -933,15 +954,17 @@ test "core validates ACKs against actual send state" {
 
 test "recovery and outbound queue byte limits are independent" {
     var recovery_limited: Config = .{};
-    recovery_limited.session.maximum_recovery_bytes = 1;
+    recovery_limited.session.maximum_recovery_bytes = 1492;
     recovery_limited.session.maximum_queued_outbound_bytes = 1024;
     recovery_limited.session.reserved_control_queue_bytes = 128;
     var first = try Core.init(std.testing.allocator, 1200, recovery_limited);
     defer first.deinit();
-    try std.testing.expectError(error.RecoveryBytesExceeded, first.trackSent(1, "xx", 2, 0));
+    const wire: [1000]u8 = @splat(1);
+    try first.trackSent(1, &wire, wire.len, 0);
+    try std.testing.expectError(error.RecoveryBytesExceeded, first.trackSent(2, &wire, wire.len, 0));
 
     var queue_limited: Config = .{};
-    queue_limited.session.maximum_recovery_bytes = 2;
+    queue_limited.session.maximum_recovery_bytes = 1492;
     queue_limited.session.maximum_queued_outbound_bytes = 2;
     queue_limited.session.reserved_control_queue_bytes = 1;
     var second = try Core.init(std.testing.allocator, 1200, queue_limited);
@@ -1389,7 +1412,7 @@ test "close is forced at the shutdown deadline when the ACK never arrives" {
     core.beginClose(0);
     try std.testing.expectEqual(CloseStep.flush, try peer.step(&core, 0));
     try std.testing.expectEqual(CloseStep.pending, try peer.step(&core, 99));
-    try std.testing.expectEqual(CloseStep.done, try peer.step(&core, 100));
+    try std.testing.expectEqual(CloseStep.timed_out, try peer.step(&core, 100));
     try std.testing.expectEqual(@as(usize, 1), peer.count);
     try expectClosedClean(&core);
 }
@@ -1403,7 +1426,123 @@ test "close deadline discards queued data" {
     _ = try core.enqueueOutbound(.application, "queued", .reliable_ordered, 0);
     core.beginClose(0);
     try std.testing.expectEqual(CloseStep.pending, try peer.step(&core, 0));
-    try std.testing.expectEqual(CloseStep.done, try peer.step(&core, 100));
+    try std.testing.expectEqual(CloseStep.timed_out, try peer.step(&core, 100));
     try std.testing.expectEqual(@as(usize, 0), peer.count);
     try expectClosedClean(&core);
+}
+
+const Wire = struct {
+    sent: std.ArrayList([]u8) = .empty,
+    messages: std.ArrayList(u32) = .empty,
+
+    fn deinit(self: *Wire) void {
+        for (self.sent.items) |bytes| std.testing.allocator.free(bytes);
+        self.sent.deinit(std.testing.allocator);
+        self.messages.deinit(std.testing.allocator);
+    }
+    fn emit(raw: *anyopaque, bytes: []const u8) SendError!void {
+        const self: *Wire = @ptrCast(@alignCast(raw));
+        const copy = std.testing.allocator.dupe(u8, bytes) catch return error.TransportFailure;
+        self.sent.append(std.testing.allocator, copy) catch return error.TransportFailure;
+    }
+    fn deliver(raw: *anyopaque, payload: receiver.BorrowedPayload) receiver.DeliveryError!void {
+        const self: *Wire = @ptrCast(@alignCast(raw));
+        self.messages.append(std.testing.allocator, std.mem.readInt(u32, payload.bytes[0..4], .little)) catch return error.ResourceLimitFailure;
+    }
+};
+
+test "sequenced messages never hold back ordered ones" {
+    var sender = try Core.init(std.testing.allocator, 576, .{});
+    defer sender.deinit();
+    var other = try Core.init(std.testing.allocator, 576, .{});
+    defer other.deinit();
+    var wire: Wire = .{};
+    defer wire.deinit();
+    var scratch: [576]u8 = undefined;
+    for ([_]frame.Reliability{
+        .unreliable_sequenced, // 0
+        .unreliable_sequenced, // 1, arrives after 2
+        .unreliable_sequenced, // 2
+        .reliable_ordered, // 3
+        .unreliable_sequenced, // 4, arrives after 5
+        .reliable_ordered, // 5
+        .reliable_sequenced, // 6
+        .unreliable_sequenced, // 7, lost
+        .reliable_ordered, // 8
+    }, 0..) |reliability, index| {
+        const payload: [4]u8 = @bitCast(@as(u32, @intCast(index)));
+        if (index % 2 == 0) {
+            _ = try sender.send(&payload, reliability, 3, &scratch, 0, &wire, Wire.emit);
+        } else {
+            _ = try sender.enqueueOutbound(.application, &payload, reliability, 3);
+            _ = try sender.flushOutbound(.application, &scratch, 8, 0, &wire, Wire.emit);
+        }
+    }
+    for ([_]usize{ 0, 2, 1, 3, 5, 4, 6, 8 }) |index| _ = try other.processIncoming(wire.sent.items[index], 0, &wire, Wire.deliver);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3, 5, 6, 8 }, wire.messages.items);
+}
+
+test "many small messages wait for a lost one instead of leaving the receive window" {
+    var config: Config = .{};
+    config.session.maximum_queued_outbound_packets = 8192;
+    var sender = try Core.init(std.testing.allocator, 576, config);
+    defer sender.deinit();
+    sender.congestion_state.window = 1 << 20;
+    var other = try Core.init(std.testing.allocator, 576, .{});
+    defer other.deinit();
+    var wire: Wire = .{};
+    defer wire.deinit();
+    var scratch: [576]u8 = undefined;
+    const total = 6000;
+    for (0..total) |index| _ = try sender.enqueueOutbound(.application, &@as([4]u8, @bitCast(@as(u32, @intCast(index)))), .reliable_ordered, 0);
+
+    var next: usize = 0;
+    var round: u64 = 1;
+    while (round < 40) : (round += 1) {
+        _ = try sender.flushOutbound(.application, &scratch, 1024, round, &wire, Wire.emit);
+        while (next < wire.sent.items.len) : (next += 1) {
+            if (next == 0) continue;
+            _ = try other.processIncoming(wire.sent.items[next], round, &wire, Wire.deliver);
+            var ack_wire: [64]u8 = undefined;
+            const sequence = std.mem.readInt(u24, wire.sent.items[next][1..4], .little);
+            const encoded = try datagram.encodeControl(.ack, &.{.{ .first = sequence, .last = sequence }}, &ack_wire);
+            _ = try sender.processIncoming(encoded, round, &wire, Wire.deliver);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), wire.messages.items.len);
+    try std.testing.expectEqual(@as(usize, total - recovery.reliable_span), sender.outboundCount(.application));
+
+    var due: [8]recovery.Due = undefined;
+    const resent = sender.collectRetransmissions(sender.nextRetransmissionDeadline().?, &due, 8);
+    try std.testing.expectEqual(@as(usize, 1), resent.items.len);
+    try Wire.emit(&wire, resent.items[0].data);
+    while (round < 200 and wire.messages.items.len < total) : (round += 1) {
+        while (next < wire.sent.items.len) : (next += 1) {
+            _ = try other.processIncoming(wire.sent.items[next], round, &wire, Wire.deliver);
+            _ = try other.receiver_state.drainPending(4096, &wire, Wire.deliver);
+            var ack_wire: [64]u8 = undefined;
+            const sequence = std.mem.readInt(u24, wire.sent.items[next][1..4], .little);
+            const encoded = try datagram.encodeControl(.ack, &.{.{ .first = sequence, .last = sequence }}, &ack_wire);
+            _ = try sender.processIncoming(encoded, round, &wire, Wire.deliver);
+        }
+        _ = try sender.flushOutbound(.application, &scratch, 1024, round, &wire, Wire.emit);
+    }
+    try std.testing.expectEqual(@as(usize, total), wire.messages.items.len);
+    for (wire.messages.items, 0..) |message, index| try std.testing.expectEqual(index, message);
+    try std.testing.expectEqual(sender.transmitter_state.reliable_index, sender.recovery_state.oldest_message);
+}
+
+test "a small recovery budget slows sending down instead of failing it" {
+    var config: Config = .{};
+    config.session.maximum_recovery_bytes = 4096;
+    var core = try Core.init(std.testing.allocator, 1492, config);
+    defer core.deinit();
+    var wire: Wire = .{};
+    defer wire.deinit();
+    var scratch: [1492]u8 = undefined;
+    const payload: [1300]u8 = @splat(1);
+    for (0..5) |_| _ = try core.enqueueOutbound(.application, &payload, .reliable_ordered, 0);
+    _ = try core.flushOutbound(.application, &scratch, 16, 0, &wire, Wire.emit);
+    try std.testing.expect(wire.sent.items.len >= 1 and wire.sent.items.len < 5);
+    try std.testing.expectError(error.OutboundQueuePending, core.send(&payload, .reliable_ordered, 0, &scratch, 0, &wire, Wire.emit));
 }

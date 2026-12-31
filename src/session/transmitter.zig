@@ -16,7 +16,7 @@ pub const EmitError = error{
     InvalidDatagram,
     TransportFailure,
 };
-pub const EmitFn = *const fn (context: *anyopaque, sequence: u32, reliable: bool, wire: []const u8) EmitError!void;
+pub const EmitFn = *const fn (context: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) EmitError!void;
 pub const Sent = struct { datagrams: usize, wire_bytes: usize };
 pub const PackedMessage = struct { payload: []const u8, reliability: frame.Reliability, channel: u8 };
 pub const PackResult = struct { messages: usize = 0, sent: Sent = .{ .datagrams = 0, .wire_bytes = 0 } };
@@ -88,7 +88,7 @@ pub const Transmitter = struct {
             .channel = channel,
             .capacity = packet_layout.capacity,
             .fragment_count = packet_layout.fragment_count,
-            .order_index = if (reliability.hasOrderIndex()) self.reserveOrder(channel) else null,
+            .order_index = if (reliability.hasOrderIndex()) self.reserveOrder(reliability, channel) else null,
             .sequence_index = if (reliability.hasSequenceIndex()) self.reserveSequence(channel) else null,
             .split_id = if (packet_layout.split) self.reserveSplit() else null,
         };
@@ -128,7 +128,7 @@ pub const Transmitter = struct {
             if (wire_size > maximum_wire_bytes -| sent.wire_bytes) break;
             const sequence = self.datagram_sequence;
             const wire = try datagram.encodeData(sequence, &.{value}, scratch[0..self.datagramMtu()]);
-            emit(context, sequence, packetization.reliability.hasReliableIndex(), wire) catch |err| {
+            emit(context, sequence, @intFromBool(packetization.reliability.hasReliableIndex()), wire) catch |err| {
                 if (had_progress or sent.datagrams != 0) return error.PartialSendFailure;
                 return err;
             };
@@ -177,7 +177,7 @@ pub const Transmitter = struct {
             if (encoded_size > writer.remaining()) break;
             try frame.encode(value, &writer);
             if (message.reliability.hasReliableIndex()) next_reliable = uint24.add(next_reliable, 1);
-            if (message.reliability.hasOrderIndex()) next_order = uint24.add(next_order, 1);
+            if (message.reliability.hasOrderIndex() and !message.reliability.hasSequenceIndex()) next_order = uint24.add(next_order, 1);
             if (message.reliability.hasSequenceIndex()) next_sequence = uint24.add(next_sequence, 1);
             count += 1;
             if (count == self.config.batching.maximum_packets_per_iteration) break;
@@ -185,11 +185,10 @@ pub const Transmitter = struct {
         if (count == 0) return .{};
 
         const wire = writer.written();
-        try emit(context, self.datagram_sequence, first.reliability.hasReliableIndex(), wire);
+        try emit(context, self.datagram_sequence, if (first.reliability.hasReliableIndex()) @intCast(count) else 0, wire);
         self.datagram_sequence = uint24.add(self.datagram_sequence, 1);
         self.reliable_index = next_reliable;
-        if (first.reliability.hasOrderIndex()) self.channels[first.channel].order = next_order;
-        if (first.reliability.hasSequenceIndex()) self.channels[first.channel].sequence = next_sequence;
+        if (first.reliability.hasOrderIndex()) self.channels[first.channel] = .{ .order = next_order, .sequence = next_sequence };
         return .{ .messages = count, .sent = .{ .datagrams = 1, .wire_bytes = wire.len } };
     }
 
@@ -269,9 +268,11 @@ pub const Transmitter = struct {
         self.reliable_index = uint24.add(value, 1);
         return value;
     }
-    fn reserveOrder(self: *Transmitter, channel: u8) u32 {
+    // The other side waits for every order index, so a sequenced message, which may be lost or dropped, only refers
+    // to the current one. The next ordered message starts the sequence over.
+    fn reserveOrder(self: *Transmitter, reliability: frame.Reliability, channel: u8) u32 {
         const value = self.channels[channel].order;
-        self.channels[channel].order = uint24.add(value, 1);
+        if (!reliability.hasSequenceIndex()) self.channels[channel] = .{ .order = uint24.add(value, 1) };
         return value;
     }
     fn reserveSequence(self: *Transmitter, channel: u8) u32 {
@@ -312,7 +313,7 @@ test "IP headers frame limits and wire estimates hold across MTU boundaries" {
         maximum_payload: usize,
         received: [8192]u8 = undefined,
         length: usize = 0,
-        fn emit(raw: *anyopaque, _: u32, _: bool, wire: []const u8) EmitError!void {
+        fn emit(raw: *anyopaque, _: u32, _: u16, wire: []const u8) EmitError!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (wire.len > self.maximum_wire) return error.TransportFailure;
             var decoded = frame.decodeDatagram(wire) catch return error.TransportFailure;
@@ -364,7 +365,7 @@ test "packed datagrams obey the receiver frame work limit" {
         wire: [1492]u8 = undefined,
         length: usize = 0,
         delivered: usize = 0,
-        fn emit(raw: *anyopaque, _: u32, _: bool, wire: []const u8) EmitError!void {
+        fn emit(raw: *anyopaque, _: u32, _: u16, wire: []const u8) EmitError!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             @memcpy(self.wire[0..wire.len], wire);
             self.length = wire.len;
@@ -397,9 +398,9 @@ test "packed datagrams obey the receiver frame work limit" {
 test "transmitter packetizes a split message within MTU" {
     const Collector = struct {
         count: usize = 0,
-        fn emit(raw: *anyopaque, sequence: u32, reliable: bool, wire: []const u8) EmitError!void {
+        fn emit(raw: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) EmitError!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (!reliable or wire.len > 576 or sequence != self.count) return error.TransportFailure;
+            if (reliable_messages == 0 or wire.len > 576 or sequence != self.count) return error.TransportFailure;
             self.count += 1;
         }
     };
@@ -416,9 +417,9 @@ test "transmitter packetizes a split message within MTU" {
 test "packetization resumes at datagram boundaries within a wire budget" {
     const Collector = struct {
         count: usize = 0,
-        fn emit(raw: *anyopaque, sequence: u32, reliable: bool, wire: []const u8) EmitError!void {
+        fn emit(raw: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) EmitError!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (!reliable or sequence != self.count) return error.TransportFailure;
+            if (reliable_messages == 0 or sequence != self.count) return error.TransportFailure;
             var decoded = frame.decodeDatagram(wire) catch return error.TransportFailure;
             const value = frame.decodeOne(&decoded.frames, 8192, 2048) catch return error.TransportFailure;
             if (decoded.frames.remaining() != 0 or value.order_index != 0) return error.TransportFailure;
@@ -461,9 +462,9 @@ test "packer fills one datagram with exact frame accounting" {
     };
     const Collector = struct {
         frames: usize = 0,
-        fn emit(raw: *anyopaque, sequence: u32, reliable: bool, wire: []const u8) EmitError!void {
+        fn emit(raw: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) EmitError!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (!reliable or sequence != 0 or wire.len != 548) return error.TransportFailure;
+            if (reliable_messages == 0 or sequence != 0 or wire.len != 548) return error.TransportFailure;
             var decoded = frame.decodeDatagram(wire) catch return error.TransportFailure;
             while (decoded.frames.remaining() != 0) {
                 const value = frame.decodeOne(&decoded.frames, 8192, 2048) catch return error.TransportFailure;
@@ -504,7 +505,7 @@ test "packer stops before incompatible traffic without mutating it" {
         }
     };
     const Collector = struct {
-        fn emit(_: *anyopaque, _: u32, _: bool, _: []const u8) EmitError!void {}
+        fn emit(_: *anyopaque, _: u32, _: u16, _: []const u8) EmitError!void {}
     };
     var transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
     defer transmitter.deinit();
@@ -531,7 +532,7 @@ test "packer keeps indices when emit fails" {
         }
     };
     const Failing = struct {
-        fn emit(_: *anyopaque, _: u32, _: bool, _: []const u8) EmitError!void {
+        fn emit(_: *anyopaque, _: u32, _: u16, _: []const u8) EmitError!void {
             return error.TransportFailure;
         }
     };
@@ -562,9 +563,9 @@ test "packer honors MTU boundaries for every reliability mode" {
     const Collector = struct {
         expected: frame.Reliability,
         calls: usize = 0,
-        fn emit(raw: *anyopaque, sequence: u32, reliable: bool, wire: []const u8) EmitError!void {
+        fn emit(raw: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) EmitError!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (sequence != 0 or reliable != self.expected.hasReliableIndex() or wire.len != 548) return error.TransportFailure;
+            if (sequence != 0 or (reliable_messages != 0) != self.expected.hasReliableIndex() or wire.len != 548) return error.TransportFailure;
             var decoded = frame.decodeDatagram(wire) catch return error.TransportFailure;
             const value = frame.decodeOne(&decoded.frames, 8192, 2048) catch return error.TransportFailure;
             if (decoded.frames.remaining() != 0 or value.reliability != self.expected) return error.TransportFailure;
@@ -602,7 +603,7 @@ test "packer honors MTU boundaries for every reliability mode" {
         try std.testing.expectEqual(@as(usize, 548), exact.sent.wire_bytes);
         try std.testing.expectEqual(@as(usize, 1), collector.calls);
         try std.testing.expectEqual(@as(u32, @intFromBool(reliability.hasReliableIndex())), transmitter.reliable_index);
-        try std.testing.expectEqual(@as(u32, @intFromBool(reliability.hasOrderIndex())), transmitter.channels[5].order);
+        try std.testing.expectEqual(@as(u32, @intFromBool(reliability.hasOrderIndex() and !reliability.hasSequenceIndex())), transmitter.channels[5].order);
         try std.testing.expectEqual(@as(u32, @intFromBool(reliability.hasSequenceIndex())), transmitter.channels[5].sequence);
 
         var oversized = [_]PackedMessage{.{ .payload = payload[0 .. capacity + 1], .reliability = reliability, .channel = 5 }};
@@ -668,9 +669,9 @@ test "packed and split messages preserve protocol indices" {
     const Collector = struct {
         frames: usize = 0,
         split_frames: usize = 0,
-        fn emit(raw: *anyopaque, _: u32, reliable: bool, wire: []const u8) EmitError!void {
+        fn emit(raw: *anyopaque, _: u32, reliable_messages: u16, wire: []const u8) EmitError!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (!reliable) return error.TransportFailure;
+            if (reliable_messages == 0) return error.TransportFailure;
             var decoded = frame.decodeDatagram(wire) catch return error.TransportFailure;
             while (decoded.frames.remaining() != 0) {
                 const value = frame.decodeOne(&decoded.frames, 8192, 2048) catch return error.TransportFailure;

@@ -270,6 +270,7 @@ fn startAtWrap(core: *Core) !void {
     const start: u32 = 0xffff80;
     core.transmitter_state.datagram_sequence = start;
     core.transmitter_state.reliable_index = start;
+    core.recovery_state.oldest_message = start;
     core.transmitter_state.channels[0].order = start;
     const window = raknet.advanced.reliability.receive_window.Window;
     core.receiver_state.datagrams = try window.init(core.receiver_state.datagram_storage, core.config.protocol.receive_window, start);

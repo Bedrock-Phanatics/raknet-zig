@@ -194,6 +194,7 @@ pub const Client = struct {
         };
         self.receipts.workspace = &self.receipt_workspace;
         transferred = true;
+        errdefer self.abort();
         try self.finishConnectedHandshake(&negotiator, deadline, options.handshake_retry_ms, options.config.batching.maximum_packets_per_iteration);
         self.last_seen_ms = time.nowMilliseconds(io);
         return self;
@@ -235,6 +236,7 @@ pub const Client = struct {
                 self.flushReceipts() catch {};
                 self.finish();
             },
+            .timed_out => self.abort(),
         }
     }
     // Best effort: without it the server only notices once its own timeout runs out
@@ -296,7 +298,7 @@ pub const Client = struct {
             return err;
         };
         errdefer if (receipt) {
-            _ = self.core.send_receipts.remove(handle.id);
+            _ = self.core.send_receipts.swapRemove(handle.id);
         };
         const now_ms = time.nowMilliseconds(self.io);
         self.outbound_deadline_ms = now_ms;

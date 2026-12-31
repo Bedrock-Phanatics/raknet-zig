@@ -34,15 +34,20 @@ pub const RetainedPayload = struct {
     }
 };
 
+/// Sequence numbers start over after every ordered message, so they only compare within one order index.
 pub const Sequenced = struct {
+    order: u32 = 0,
     latest: u32 = 0,
     initialized: bool = false,
 
-    pub fn accept(self: *Sequenced, raw_index: u32) bool {
+    pub fn accept(self: *Sequenced, raw_order: u32, raw_index: u32) bool {
+        const order = uint24.normalize(raw_order);
         const index = uint24.normalize(raw_index);
-        if (self.initialized and !uint24.isNewer(index, self.latest)) return false;
-        self.latest = index;
-        self.initialized = true;
+        if (self.initialized) {
+            if (uint24.isOlder(order, self.order)) return false;
+            if (order == self.order and !uint24.isNewer(index, self.latest)) return false;
+        }
+        self.* = .{ .order = order, .latest = index, .initialized = true };
         return true;
     }
 };
@@ -216,7 +221,7 @@ pub const Store = struct {
                 self.class_heads[class_index] = self.packets[packet_ref].next;
                 return packet_ref;
             }
-            packet_ref = try self.takeUnused() orelse return error.OrderQueueFull;
+            packet_ref = try self.takeUnused() orelse self.reclaim() orelse return error.OrderQueueFull;
             const storage = self.allocator.alloc(u8, class_sizes[class_index]) catch |err| {
                 self.returnUnused(packet_ref);
                 return err;
@@ -226,7 +231,7 @@ pub const Store = struct {
             self.retained_bytes += storage.len;
             return packet_ref;
         }
-        packet_ref = try self.takeUnused() orelse return error.OrderQueueFull;
+        packet_ref = try self.takeUnused() orelse self.reclaim() orelse return error.OrderQueueFull;
         const storage = self.allocator.alloc(u8, len) catch |err| {
             self.returnUnused(packet_ref);
             return err;
@@ -263,6 +268,21 @@ pub const Store = struct {
         return packet_ref;
     }
 
+    // Free entries may all hold storage of other sizes.
+    fn reclaim(self: *Store) ?u32 {
+        for (&self.class_heads) |*head| {
+            const packet_ref = head.*;
+            if (packet_ref == empty_ref) continue;
+            const packet = &self.packets[packet_ref];
+            head.* = packet.next;
+            self.retained_bytes -= packet.storage.len;
+            self.allocator.free(packet.storage);
+            packet.* = .{};
+            return packet_ref;
+        }
+        return null;
+    }
+
     fn grow(self: *Store) !void {
         const old_len = self.packets.len;
         if (old_len == self.maximum_entries) return;
@@ -285,10 +305,28 @@ fn classIndex(len: usize) ?usize {
 
 test "sequenced packets use modular ordering" {
     var sequence: Sequenced = .{};
-    try std.testing.expect(sequence.accept(0xffffff));
-    try std.testing.expect(sequence.accept(0));
-    try std.testing.expect(!sequence.accept(0xffffff));
-    try std.testing.expect(!sequence.accept(0));
+    try std.testing.expect(sequence.accept(0, 0xffffff));
+    try std.testing.expect(sequence.accept(0, 0));
+    try std.testing.expect(!sequence.accept(0, 0xffffff));
+    try std.testing.expect(!sequence.accept(0, 0));
+    try std.testing.expect(sequence.accept(1, 0));
+    try std.testing.expect(!sequence.accept(0, 5));
+}
+
+test "entries move between payload sizes instead of reporting a full queue" {
+    var store = try Store.init(std.testing.allocator, 1, 2, 4096, 64);
+    defer store.deinit();
+    try std.testing.expect(try store.push(0, 1, "a"));
+    try std.testing.expect(try store.push(0, 2, "b"));
+    try store.advanceBorrowed(0, 0);
+    (try store.pop(0)).?.deinit();
+    const large: [300]u8 = @splat('c');
+    try std.testing.expect(try store.push(0, 3, &large));
+    (try store.pop(0)).?.deinit();
+    const huge: [2000]u8 = @splat('d');
+    try std.testing.expect(try store.push(0, 4, &huge));
+    try std.testing.expectEqualStrings(&large, store.peek(0, 3).?);
+    try std.testing.expectEqualStrings(&huge, store.peek(0, 4).?);
 }
 
 test "packet metadata grows on demand up to the limit" {
