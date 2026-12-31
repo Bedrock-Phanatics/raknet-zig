@@ -44,24 +44,32 @@ pub const Packetization = struct {
     }
 };
 
+const Channel = struct { order: u32 = 0, sequence: u32 = 0 };
+
 pub const Transmitter = struct {
     config: Config,
     mtu: u16,
     ip_udp_overhead: u16 = 28,
     datagram_sequence: u32 = 0,
     reliable_index: u32 = 0,
-    sequence_indices: [256]u32 = @splat(0),
-    order_indices: [256]u32 = @splat(0),
+    allocator: std.mem.Allocator,
+    channels: []Channel,
     split_id: u16 = 0,
 
-    pub fn init(mtu: u16, config: Config) !Transmitter {
-        return initWithOverhead(mtu, config, 28);
+    pub fn init(allocator: std.mem.Allocator, mtu: u16, config: Config) !Transmitter {
+        return initWithOverhead(allocator, mtu, config, 28);
     }
-    pub fn initWithOverhead(mtu: u16, config: Config, ip_udp_overhead: u16) !Transmitter {
+    pub fn initWithOverhead(allocator: std.mem.Allocator, mtu: u16, config: Config, ip_udp_overhead: u16) !Transmitter {
         try config.validate();
         if (mtu < config.protocol.minimum_mtu or mtu > config.protocol.maximum_mtu) return error.InvalidMtu;
         if (ip_udp_overhead != 28 and ip_udp_overhead != 48) return error.InvalidMtu;
-        return .{ .config = config, .mtu = mtu, .ip_udp_overhead = ip_udp_overhead };
+        const channels = try allocator.alloc(Channel, config.protocol.maximum_order_channels);
+        @memset(channels, .{});
+        return .{ .allocator = allocator, .channels = channels, .config = config, .mtu = mtu, .ip_udp_overhead = ip_udp_overhead };
+    }
+    pub fn deinit(self: *Transmitter) void {
+        self.allocator.free(self.channels);
+        self.* = undefined;
     }
     pub fn datagramMtu(self: *const Transmitter) u16 {
         return self.mtu - self.ip_udp_overhead;
@@ -148,8 +156,8 @@ pub const Transmitter = struct {
         try writer.byte(0x84);
         try writer.u24le(self.datagram_sequence);
         var next_reliable = self.reliable_index;
-        var next_order = if (first.reliability.hasOrderIndex()) self.order_indices[first.channel] else 0;
-        var next_sequence = if (first.reliability.hasSequenceIndex()) self.sequence_indices[first.channel] else 0;
+        var next_order = if (first.reliability.hasOrderIndex()) self.channels[first.channel].order else 0;
+        var next_sequence = if (first.reliability.hasSequenceIndex()) self.channels[first.channel].sequence else 0;
         var count: usize = 0;
 
         var pending: ?PackedMessage = first;
@@ -180,8 +188,8 @@ pub const Transmitter = struct {
         try emit(context, self.datagram_sequence, first.reliability.hasReliableIndex(), wire);
         self.datagram_sequence = uint24.add(self.datagram_sequence, 1);
         self.reliable_index = next_reliable;
-        if (first.reliability.hasOrderIndex()) self.order_indices[first.channel] = next_order;
-        if (first.reliability.hasSequenceIndex()) self.sequence_indices[first.channel] = next_sequence;
+        if (first.reliability.hasOrderIndex()) self.channels[first.channel].order = next_order;
+        if (first.reliability.hasSequenceIndex()) self.channels[first.channel].sequence = next_sequence;
         return .{ .messages = count, .sent = .{ .datagrams = 1, .wire_bytes = wire.len } };
     }
 
@@ -255,13 +263,13 @@ pub const Transmitter = struct {
         return value;
     }
     fn reserveOrder(self: *Transmitter, channel: u8) u32 {
-        const value = self.order_indices[channel];
-        self.order_indices[channel] = uint24.add(value, 1);
+        const value = self.channels[channel].order;
+        self.channels[channel].order = uint24.add(value, 1);
         return value;
     }
     fn reserveSequence(self: *Transmitter, channel: u8) u32 {
-        const value = self.sequence_indices[channel];
-        self.sequence_indices[channel] = uint24.add(value, 1);
+        const value = self.channels[channel].sequence;
+        self.channels[channel].sequence = uint24.add(value, 1);
         return value;
     }
     fn reserveSplit(self: *Transmitter) u16 {
@@ -314,7 +322,8 @@ test "IP headers frame limits and wire estimates hold across MTU boundaries" {
                 config.protocol.maximum_mtu = mtu;
                 config.protocol.maximum_datagram_size = @max(2048, mtu);
                 config.protocol.maximum_frame_payload = frame_limit;
-                var transmitter = try Transmitter.initWithOverhead(mtu, config, overhead);
+                var transmitter = try Transmitter.initWithOverhead(std.testing.allocator, mtu, config, overhead);
+                defer transmitter.deinit();
                 var scratch: [65_507]u8 = undefined;
                 const payload: [8192]u8 = @splat(0xfe);
                 var collector: Collector = .{ .maximum_wire = mtu - overhead, .maximum_payload = @min(8191, frame_limit) };
@@ -329,9 +338,10 @@ test "IP headers frame limits and wire estimates hold across MTU boundaries" {
     var config: Config = .{};
     config.protocol.maximum_split_bytes = std.math.maxInt(usize);
     config.session.maximum_split_bytes_per_connection = std.math.maxInt(usize);
-    const transmitter = try Transmitter.init(576, config);
+    var transmitter = try Transmitter.init(std.testing.allocator, 576, config);
+    defer transmitter.deinit();
     try std.testing.expectError(error.MessageTooLarge, transmitter.fragmentCount(std.math.maxInt(usize), .reliable, 0));
-    try std.testing.expectError(error.InvalidMtu, Transmitter.initWithOverhead(576, .{}, 0));
+    try std.testing.expectError(error.InvalidMtu, Transmitter.initWithOverhead(std.testing.allocator, 576, .{}, 0));
 }
 
 test "packed datagrams obey the receiver frame work limit" {
@@ -360,7 +370,8 @@ test "packed datagrams obey the receiver frame work limit" {
     };
     var config: Config = .{};
     config.batching.maximum_packets_per_iteration = 2;
-    var transmitter = try Transmitter.init(1492, config);
+    var transmitter = try Transmitter.init(std.testing.allocator, 1492, config);
+    defer transmitter.deinit();
     var receiver = try @import("receiver.zig").Receiver.init(std.testing.allocator, config);
     defer receiver.deinit();
     const messages: [3]PackedMessage = @splat(.{ .payload = "x", .reliability = .reliable_ordered, .channel = 0 });
@@ -385,7 +396,8 @@ test "transmitter packetizes a split message within MTU" {
             self.count += 1;
         }
     };
-    var transmitter = try Transmitter.init(576, .{});
+    var transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+    defer transmitter.deinit();
     var scratch: [576]u8 = undefined;
     var payload: [1200]u8 = @splat(1);
     var collector: Collector = .{};
@@ -408,7 +420,8 @@ test "packetization resumes at datagram boundaries within a wire budget" {
             self.count += 1;
         }
     };
-    var transmitter = try Transmitter.init(576, .{});
+    var transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+    defer transmitter.deinit();
     var scratch: [576]u8 = undefined;
     var payload: [1200]u8 = @splat(1);
     var collector: Collector = .{};
@@ -453,7 +466,8 @@ test "packer fills one datagram with exact frame accounting" {
             }
         }
     };
-    var transmitter = try Transmitter.init(576, .{});
+    var transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+    defer transmitter.deinit();
     var scratch: [576]u8 = undefined;
     var first: [262]u8 = @splat(1);
     var second: [262]u8 = @splat(2);
@@ -469,7 +483,7 @@ test "packer fills one datagram with exact frame accounting" {
     try std.testing.expectEqual(@as(usize, 548), result.sent.wire_bytes);
     try std.testing.expectEqual(@as(usize, 2), collector.frames);
     try std.testing.expectEqual(@as(u32, 2), transmitter.reliable_index);
-    try std.testing.expectEqual(@as(u32, 2), transmitter.order_indices[3]);
+    try std.testing.expectEqual(@as(u32, 2), transmitter.channels[3].order);
 }
 
 test "packer stops before incompatible traffic without mutating it" {
@@ -485,7 +499,8 @@ test "packer stops before incompatible traffic without mutating it" {
     const Collector = struct {
         fn emit(_: *anyopaque, _: u32, _: bool, _: []const u8) EmitError!void {}
     };
-    var transmitter = try Transmitter.init(576, .{});
+    var transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+    defer transmitter.deinit();
     var scratch: [576]u8 = undefined;
     const messages = [_]PackedMessage{
         .{ .payload = "a", .reliability = .reliable_ordered, .channel = 0 },
@@ -494,8 +509,8 @@ test "packer stops before incompatible traffic without mutating it" {
     var unused: u8 = 0;
     const result = try transmitter.pack(MessageIterator{ .messages = &messages }, &scratch, scratch.len, &unused, Collector.emit);
     try std.testing.expectEqual(@as(usize, 1), result.messages);
-    try std.testing.expectEqual(@as(u32, 1), transmitter.order_indices[0]);
-    try std.testing.expectEqual(@as(u32, 0), transmitter.order_indices[1]);
+    try std.testing.expectEqual(@as(u32, 1), transmitter.channels[0].order);
+    try std.testing.expectEqual(@as(u32, 0), transmitter.channels[1].order);
 }
 
 test "packer keeps indices when emit fails" {
@@ -513,7 +528,8 @@ test "packer keeps indices when emit fails" {
             return error.TransportFailure;
         }
     };
-    var transmitter = try Transmitter.init(576, .{});
+    var transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+    defer transmitter.deinit();
     var scratch: [576]u8 = undefined;
     const messages = [_]PackedMessage{
         .{ .payload = "a", .reliability = .reliable_ordered, .channel = 2 },
@@ -523,7 +539,7 @@ test "packer keeps indices when emit fails" {
     try std.testing.expectError(error.TransportFailure, transmitter.pack(MessageIterator{ .messages = &messages }, &scratch, scratch.len, &unused, Failing.emit));
     try std.testing.expectEqual(@as(u32, 0), transmitter.datagram_sequence);
     try std.testing.expectEqual(@as(u32, 0), transmitter.reliable_index);
-    try std.testing.expectEqual(@as(u32, 0), transmitter.order_indices[2]);
+    try std.testing.expectEqual(@as(u32, 0), transmitter.channels[2].order);
 }
 
 test "packer honors MTU boundaries for every reliability mode" {
@@ -556,14 +572,16 @@ test "packer honors MTU boundaries for every reliability mode" {
     for (std.enums.values(frame.Reliability)) |reliability| {
         if (!reliability.supportedForSend()) {
             const unsupported = [_]PackedMessage{.{ .payload = "x", .reliability = reliability, .channel = 5 }};
-            const unsupported_transmitter = try Transmitter.init(576, .{});
+            var unsupported_transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+            defer unsupported_transmitter.deinit();
             try std.testing.expectError(error.UnsupportedReliability, unsupported_transmitter.packReady(MessageIterator{ .messages = &unsupported }));
             continue;
         }
         const capacity = try payloadCapacity(548, reliability, false);
         var payload: [576]u8 = @splat(0xa5);
         const messages = [_]PackedMessage{.{ .payload = payload[0..capacity], .reliability = reliability, .channel = 5 }};
-        var transmitter = try Transmitter.init(576, .{});
+        var transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+        defer transmitter.deinit();
         var scratch: [576]u8 = undefined;
         var collector: Collector = .{ .expected = reliability };
 
@@ -577,11 +595,12 @@ test "packer honors MTU boundaries for every reliability mode" {
         try std.testing.expectEqual(@as(usize, 548), exact.sent.wire_bytes);
         try std.testing.expectEqual(@as(usize, 1), collector.calls);
         try std.testing.expectEqual(@as(u32, @intFromBool(reliability.hasReliableIndex())), transmitter.reliable_index);
-        try std.testing.expectEqual(@as(u32, @intFromBool(reliability.hasOrderIndex())), transmitter.order_indices[5]);
-        try std.testing.expectEqual(@as(u32, @intFromBool(reliability.hasSequenceIndex())), transmitter.sequence_indices[5]);
+        try std.testing.expectEqual(@as(u32, @intFromBool(reliability.hasOrderIndex())), transmitter.channels[5].order);
+        try std.testing.expectEqual(@as(u32, @intFromBool(reliability.hasSequenceIndex())), transmitter.channels[5].sequence);
 
         var oversized = [_]PackedMessage{.{ .payload = payload[0 .. capacity + 1], .reliability = reliability, .channel = 5 }};
-        var oversized_transmitter = try Transmitter.init(576, .{});
+        var oversized_transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+        defer oversized_transmitter.deinit();
         if (reliability.hasReliableIndex()) {
             const result = try oversized_transmitter.pack(MessageIterator{ .messages = &oversized }, &scratch, 576, &collector, Collector.emit);
             try std.testing.expectEqual(@as(usize, 0), result.messages);
@@ -604,7 +623,8 @@ test "packing readiness detects full and incompatible prefixes" {
             return self.messages[self.index];
         }
     };
-    const transmitter = try Transmitter.init(576, .{});
+    var transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+    defer transmitter.deinit();
     const small = [_]PackedMessage{
         .{ .payload = "a", .reliability = .reliable_ordered, .channel = 0 },
         .{ .payload = "b", .reliability = .reliable_ordered, .channel = 0 },
@@ -660,7 +680,8 @@ test "packed and split messages preserve protocol indices" {
             }
         }
     };
-    var transmitter = try Transmitter.init(576, .{});
+    var transmitter = try Transmitter.init(std.testing.allocator, 576, .{});
+    defer transmitter.deinit();
     var scratch: [576]u8 = undefined;
     const prefix = [_]PackedMessage{
         .{ .payload = "a", .reliability = .reliable_ordered, .channel = 2 },
@@ -678,6 +699,6 @@ test "packed and split messages preserve protocol indices" {
     try std.testing.expectEqual(@as(usize, 6), collector.frames);
     try std.testing.expectEqual(@as(usize, 3), collector.split_frames);
     try std.testing.expectEqual(@as(u32, 6), transmitter.reliable_index);
-    try std.testing.expectEqual(@as(u32, 4), transmitter.order_indices[2]);
+    try std.testing.expectEqual(@as(u32, 4), transmitter.channels[2].order);
     try std.testing.expectEqual(@as(u16, 1), transmitter.split_id);
 }

@@ -43,6 +43,7 @@ pub const Client = struct {
     receive_storage: []u8,
     frame_scratch: []frame.Frame,
     receipts: receipt_batch.Batch,
+    receipt_workspace: receipt_batch.Workspace,
     client_guid: u64,
     server_guid: u64,
     mtu: u16,
@@ -168,7 +169,9 @@ pub const Client = struct {
         const overhead = net_address.ipUdpOverhead(server);
         var core = try core_mod.Core.initWithOverhead(allocator, reply2.mtu, options.config, overhead);
         errdefer if (transferred) self.core.deinit() else core.deinit();
-        var receipts = try receipt_batch.Batch.init(allocator, options.config.batching.maximum_ack_records, reply2.mtu - overhead, options.config.protocol.maximum_acknowledged_datagrams);
+        var workspace = try receipt_batch.Workspace.init(allocator, options.config.batching.maximum_ack_records, reply2.mtu - overhead);
+        errdefer if (transferred) self.receipt_workspace.deinit() else workspace.deinit();
+        var receipts = try receipt_batch.Batch.init(allocator, &workspace, options.config.batching.maximum_ack_records, reply2.mtu - overhead, options.config.protocol.maximum_acknowledged_datagrams);
         errdefer if (transferred) self.receipts.deinit() else receipts.deinit();
         self.* = .{
             .allocator = allocator,
@@ -182,12 +185,14 @@ pub const Client = struct {
             .receive_storage = receive_storage,
             .frame_scratch = frame_scratch,
             .receipts = receipts,
+            .receipt_workspace = workspace,
             .client_guid = guid,
             .server_guid = reply2.server_guid,
             .mtu = reply2.mtu,
             .last_seen_ms = time.nowMilliseconds(io),
             .keepalive_interval_ms = keepaliveInterval(options),
         };
+        self.receipts.workspace = &self.receipt_workspace;
         transferred = true;
         try self.finishConnectedHandshake(&negotiator, deadline, options.handshake_retry_ms, options.config.batching.maximum_packets_per_iteration);
         self.last_seen_ms = time.nowMilliseconds(io);
@@ -252,6 +257,7 @@ pub const Client = struct {
         self.abort();
         self.socket.close();
         self.receipts.deinit();
+        self.receipt_workspace.deinit();
         self.core.deinit();
         self.allocator.free(self.receive_storage);
         self.allocator.free(self.messages);

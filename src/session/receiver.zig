@@ -55,8 +55,8 @@ pub const Receiver = struct {
     config: Config,
     datagrams: receive_window.Window,
     reliable: receive_window.Window,
-    datagram_storage: []bool,
-    reliable_storage: []bool,
+    datagram_storage: []usize,
+    reliable_storage: []usize,
     splits: reassembly.Reassembler,
     ordered: ordered_store.Store,
     sequenced: []ordered_store.Sequenced,
@@ -65,9 +65,9 @@ pub const Receiver = struct {
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !Receiver {
         try config.validate();
-        const datagram_storage = try allocator.alloc(bool, config.protocol.receive_window);
+        const datagram_storage = try allocator.alloc(usize, receive_window.Window.wordCount(config.protocol.receive_window));
         errdefer allocator.free(datagram_storage);
-        const reliable_storage = try allocator.alloc(bool, config.protocol.reliable_window);
+        const reliable_storage = try allocator.alloc(usize, receive_window.Window.wordCount(config.protocol.reliable_window));
         errdefer allocator.free(reliable_storage);
         var splits = try reassembly.Reassembler.init(allocator, .{
             .maximum_parts = config.protocol.maximum_split_parts,
@@ -85,8 +85,8 @@ pub const Receiver = struct {
         return .{
             .allocator = allocator,
             .config = config,
-            .datagrams = try receive_window.Window.init(datagram_storage, 0),
-            .reliable = try receive_window.Window.init(reliable_storage, 0),
+            .datagrams = try receive_window.Window.init(datagram_storage, config.protocol.receive_window, 0),
+            .reliable = try receive_window.Window.init(reliable_storage, config.protocol.reliable_window, 0),
             .datagram_storage = datagram_storage,
             .reliable_storage = reliable_storage,
             .splits = splits,
@@ -412,16 +412,16 @@ test "malformed suffix cannot consume sequence state or invoke callbacks" {
     wire_storage[prefix.len] = @as(u8, @backingInt(frame.Reliability.reliable_ordered)) << 5;
     wire_storage[prefix.len + 1] = 0;
 
-    var datagrams_before: [8]bool = undefined;
-    var reliable_before: [8]bool = undefined;
+    var datagrams_before: [1]usize = undefined;
+    var reliable_before: [1]usize = undefined;
     @memcpy(&datagrams_before, receiver.datagram_storage);
     @memcpy(&reliable_before, receiver.reliable_storage);
     try std.testing.expectError(error.Truncated, receiver.process(wire_storage[0..malformed_len], 100, &counter, Counter.deliver));
     try std.testing.expectEqual(@as(usize, 0), counter.count);
     try std.testing.expectEqual(@as(u32, 0), receiver.datagrams.expected);
     try std.testing.expectEqual(@as(u32, 0), receiver.reliable.expected);
-    try std.testing.expectEqualSlices(bool, &datagrams_before, receiver.datagram_storage);
-    try std.testing.expectEqualSlices(bool, &reliable_before, receiver.reliable_storage);
+    try std.testing.expectEqualSlices(usize, &datagrams_before, receiver.datagram_storage);
+    try std.testing.expectEqualSlices(usize, &reliable_before, receiver.reliable_storage);
 
     const corrected = try @import("../protocol/datagram.zig").encodeData(0, &valid, &wire_storage);
     const receipt = try receiver.process(corrected, 101, &counter, Counter.deliver);
@@ -984,7 +984,7 @@ test "zero-length frames consume ordering state without delivery" {
 test "ordered and reliable indices cross the 24-bit wrap" {
     var receiver = try Receiver.init(std.testing.allocator, .{});
     defer receiver.deinit();
-    receiver.reliable = try receive_window.Window.init(receiver.reliable_storage, 0xfffffe);
+    receiver.reliable = try receive_window.Window.init(receiver.reliable_storage, receiver.config.protocol.reliable_window, 0xfffffe);
     receiver.ordered.channels[0].expected = 0xfffffe;
     var collector: TestCollector = .{};
     var storage: [128]u8 = undefined;
@@ -1013,7 +1013,7 @@ test "datagram jumps are bounded before delivery including wrap and repeated att
     for ([_]u32{ 0, 0xfffffc }) |initial| {
         var receiver = try Receiver.init(std.testing.allocator, config);
         defer receiver.deinit();
-        receiver.datagrams = try receive_window.Window.init(receiver.datagram_storage, initial);
+        receiver.datagrams = try receive_window.Window.init(receiver.datagram_storage, receiver.config.protocol.receive_window, initial);
         var collector: TestCollector = .{};
         var storage: [128]u8 = undefined;
         const frames = [_]frame.Frame{.{ .reliability = .unreliable, .payload = "ok" }};

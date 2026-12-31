@@ -5,13 +5,32 @@ const ack = @import("../protocol/ack.zig");
 const datagram = @import("../protocol/datagram.zig");
 const receiver = @import("../session/receiver.zig");
 
+/// Encoding space used only while a batch is flushed. One is enough for every session of a socket.
+pub const Workspace = struct {
+    allocator: std.mem.Allocator,
+    records: []ack.Record,
+    wire: []u8,
+
+    pub fn init(allocator: std.mem.Allocator, capacity: usize, maximum_mtu: usize) !Workspace {
+        const records = try allocator.alloc(ack.Record, capacity);
+        errdefer allocator.free(records);
+        return .{ .allocator = allocator, .records = records, .wire = try allocator.alloc(u8, try std.math.mul(usize, maximum_mtu, 2)) };
+    }
+
+    pub fn deinit(self: *Workspace) void {
+        self.allocator.free(self.wire);
+        self.allocator.free(self.records);
+        self.* = undefined;
+    }
+};
+
 pub const Batch = struct {
     allocator: std.mem.Allocator,
-    ack_values: []u32,
-    nack_values: []ack.Record,
-    records: []ack.Record,
-    wire_storage: []u8,
-    messages: []std.Io.net.OutgoingMessage,
+    workspace: *Workspace,
+    // Both lists grow up to capacity on demand.
+    ack_values: []u32 = &.{},
+    nack_values: []ack.Record = &.{},
+    capacity: usize,
     mtu: usize,
     maximum_sequences: usize,
     ack_count: usize = 0,
@@ -20,38 +39,28 @@ pub const Batch = struct {
     ack_records_sent: u64 = 0,
     nack_records_sent: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, capacity: usize, mtu: usize, maximum_sequences: usize) !Batch {
+    pub fn init(allocator: std.mem.Allocator, workspace: *Workspace, capacity: usize, mtu: usize, maximum_sequences: usize) !Batch {
         if (capacity == 0 or capacity > 65_535 or mtu < 8 or maximum_sequences == 0 or maximum_sequences > 0x800000) return error.InvalidConfiguration;
         const bounded_capacity = @min(capacity, (mtu - 3) / 4);
-        if (bounded_capacity < 2) return error.InvalidConfiguration;
-        const ack_values = try allocator.alloc(u32, bounded_capacity);
-        errdefer allocator.free(ack_values);
-        const nack_values = try allocator.alloc(ack.Record, bounded_capacity);
-        errdefer allocator.free(nack_values);
-        const records = try allocator.alloc(ack.Record, bounded_capacity);
-        errdefer allocator.free(records);
-        const wire_storage = try allocator.alloc(u8, try std.math.mul(usize, mtu, 2));
-        errdefer allocator.free(wire_storage);
-        const messages = try allocator.alloc(std.Io.net.OutgoingMessage, 2);
+        if (bounded_capacity < 2 or workspace.records.len < bounded_capacity or workspace.wire.len < mtu * 2) return error.InvalidConfiguration;
         return .{
             .allocator = allocator,
-            .ack_values = ack_values,
-            .nack_values = nack_values,
-            .records = records,
-            .wire_storage = wire_storage,
-            .messages = messages,
+            .workspace = workspace,
+            .capacity = bounded_capacity,
             .mtu = mtu,
             .maximum_sequences = maximum_sequences,
         };
     }
 
     pub fn deinit(self: *Batch) void {
-        self.allocator.free(self.messages);
-        self.allocator.free(self.wire_storage);
-        self.allocator.free(self.records);
         self.allocator.free(self.nack_values);
         self.allocator.free(self.ack_values);
         self.* = undefined;
+    }
+
+    fn reserve(self: *Batch, comptime T: type, values: *[]T, needed: usize) !void {
+        if (needed <= values.len) return;
+        values.* = try self.allocator.realloc(values.*, @min(self.capacity, @max(8, @max(needed, values.len * 2))));
     }
 
     pub fn count(self: Batch) usize {
@@ -69,9 +78,11 @@ pub const Batch = struct {
         else
             0;
         if (sequence_needed > self.maximum_sequences or
-            self.ack_count + @intFromBool(receipt.acknowledge != null) > self.ack_values.len or
-            self.nack_count + nack_needed > self.nack_values.len or
+            self.ack_count + @intFromBool(receipt.acknowledge != null) > self.capacity or
+            self.nack_count + nack_needed > self.capacity or
             sequence_needed > self.maximum_sequences -| self.nack_sequences) return error.ReceiptBatchFull;
+        try self.reserve(u32, &self.ack_values, self.ack_count + @intFromBool(receipt.acknowledge != null));
+        try self.reserve(ack.Record, &self.nack_values, self.nack_count + nack_needed);
         if (receipt.acknowledge) |sequence| {
             self.ack_values[self.ack_count] = sequence;
             self.ack_count += 1;
@@ -95,25 +106,28 @@ pub const Batch = struct {
         const ack_take = @min(self.ack_count, maximum_work - nack_take);
         var nack_sequences_sent: usize = 0;
         for (self.nack_values[0..nack_take]) |record| nack_sequences_sent += record.count();
+        const records = self.workspace.records;
+        const wire_storage = self.workspace.wire;
+        var messages: [2]std.Io.net.OutgoingMessage = undefined;
         var message_count: usize = 0;
         var ack_records: usize = 0;
         var nack_records: usize = 0;
 
         if (ack_take != 0) {
-            const canonical = canonicalizeValues(self.ack_values[0..ack_take], self.records);
+            const canonical = canonicalizeValues(self.ack_values[0..ack_take], records);
             ack_records = canonical.len;
-            const wire = datagram.encodeControl(.ack, canonical, self.wire_storage[0..self.mtu]) catch return error.InternalFailure;
-            self.messages[message_count] = .{ .address = destination, .data_ptr = wire.ptr, .data_len = wire.len };
+            const wire = datagram.encodeControl(.ack, canonical, wire_storage[0..self.mtu]) catch return error.InternalFailure;
+            messages[message_count] = .{ .address = destination, .data_ptr = wire.ptr, .data_len = wire.len };
             message_count += 1;
         }
         if (nack_take != 0) {
-            const canonical = canonicalizeRanges(self.nack_values[0..nack_take], self.records);
+            const canonical = canonicalizeRanges(self.nack_values[0..nack_take], records);
             nack_records = canonical.len;
-            const wire = datagram.encodeControl(.nack, canonical, self.wire_storage[self.mtu .. self.mtu * 2]) catch return error.InternalFailure;
-            self.messages[message_count] = .{ .address = destination, .data_ptr = wire.ptr, .data_len = wire.len };
+            const wire = datagram.encodeControl(.nack, canonical, wire_storage[self.mtu .. self.mtu * 2]) catch return error.InternalFailure;
+            messages[message_count] = .{ .address = destination, .data_ptr = wire.ptr, .data_len = wire.len };
             message_count += 1;
         }
-        socket.sendMany(self.messages[0..message_count]) catch return error.TransportFailure;
+        socket.sendMany(messages[0..message_count]) catch return error.TransportFailure;
         self.ack_records_sent += ack_records;
         self.nack_records_sent += nack_records;
         removePrefix(u32, self.ack_values, &self.ack_count, ack_take);
@@ -182,7 +196,9 @@ test "canonical ranges are sorted coalesced and deduplicated" {
 }
 
 test "receipt storage rejects overflow atomically" {
-    var batch = try Batch.init(std.testing.allocator, 2, 576, 32);
+    var workspace = try Workspace.init(std.testing.allocator, 8, 576);
+    defer workspace.deinit();
+    var batch = try Batch.init(std.testing.allocator, &workspace, 2, 576, 32);
     defer batch.deinit();
     try batch.append(.{ .acknowledge = 1 });
     try batch.append(.{ .acknowledge = 2 });
@@ -197,7 +213,9 @@ test "flush emits canonical ACK and NACK datagrams" {
     defer receiver_socket.close();
     var sender = try backend.Socket.bind(io, address, 576);
     defer sender.close();
-    var batch = try Batch.init(std.testing.allocator, 8, 576, 32);
+    var workspace = try Workspace.init(std.testing.allocator, 8, 576);
+    defer workspace.deinit();
+    var batch = try Batch.init(std.testing.allocator, &workspace, 8, 576, 32);
     defer batch.deinit();
     try batch.append(.{ .acknowledge = 3 });
     try batch.append(.{ .acknowledge = 2, .missing = .{ .first = 8, .last = 10, .count = 3 } });
@@ -223,7 +241,9 @@ test "flush work is bounded and carries remaining receipts" {
     defer receiver_socket.close();
     var sender = try backend.Socket.bind(io, address, 576);
     defer sender.close();
-    var batch = try Batch.init(std.testing.allocator, 8, 576, 32);
+    var workspace = try Workspace.init(std.testing.allocator, 8, 576);
+    defer workspace.deinit();
+    var batch = try Batch.init(std.testing.allocator, &workspace, 8, 576, 32);
     defer batch.deinit();
     for (1..5) |sequence| try batch.append(.{ .acknowledge = @intCast(sequence) });
     try std.testing.expectEqual(@as(usize, 2), try batch.flush(&sender, &receiver_socket.value.address, 2));
@@ -233,7 +253,9 @@ test "flush work is bounded and carries remaining receipts" {
 }
 
 test "NACK expansion is capped before coalescing" {
-    var batch = try Batch.init(std.testing.allocator, 8, 576, 4);
+    var workspace = try Workspace.init(std.testing.allocator, 8, 576);
+    defer workspace.deinit();
+    var batch = try Batch.init(std.testing.allocator, &workspace, 8, 576, 4);
     defer batch.deinit();
     try batch.append(.{ .missing = .{ .first = 1, .last = 4, .count = 4 } });
     try std.testing.expectError(error.ReceiptBatchFull, batch.append(.{ .missing = .{ .first = 5, .last = 5, .count = 1 } }));
@@ -241,7 +263,9 @@ test "NACK expansion is capped before coalescing" {
 }
 
 fn checkBatchAllocationFailures(allocator: std.mem.Allocator) !void {
-    var batch = try Batch.init(allocator, 8, 576, 32);
+    var workspace = try Workspace.init(allocator, 8, 576);
+    defer workspace.deinit();
+    var batch = try Batch.init(allocator, &workspace, 8, 576, 32);
     defer batch.deinit();
     try batch.append(.{ .acknowledge = 1, .missing = .{ .first = 2, .last = 3, .count = 2 } });
     try std.testing.expectEqual(@as(usize, 2), batch.count());

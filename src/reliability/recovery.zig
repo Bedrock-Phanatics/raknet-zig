@@ -6,6 +6,9 @@ const uint24 = @import("../util/uint24.zig");
 
 const none = std.math.maxInt(u32);
 const class_count = 5;
+const page_slots = 32;
+/// Buffers kept once everything is acknowledged. A larger burst is returned to the allocator.
+const idle_retained_bytes = 16 * 1024;
 
 pub const StoragePolicy = enum { exact, size_classes, mtu_slabs };
 
@@ -25,6 +28,13 @@ const Slot = struct {
     heap_index: u32 = none,
     active_previous: u32 = none,
     active_next: u32 = none,
+    receipt: u64 = 0,
+};
+
+// Slots are allocated in pages because most sessions only have a few datagrams in flight.
+const Page = struct {
+    slots: [page_slots]Slot = @splat(.{}),
+    live: u32 = 0,
 };
 
 const Block = struct {
@@ -39,7 +49,9 @@ pub const DueBatch = struct { items: []Due, exhausted: usize, inspected: usize }
 
 pub const Recovery = struct {
     allocator: std.mem.Allocator,
-    slots: []Slot,
+    pages: []?*Page,
+    spare_page: ?*Page = null,
+    slot_count: usize,
     heap: []u32,
     blocks: []Block,
     heap_len: usize = 0,
@@ -56,7 +68,6 @@ pub const Recovery = struct {
     unused_head: u32 = none,
     active_head: u32 = none,
     free_heads: [class_count]u32 = @splat(none),
-    receipt_ids: []u64 = &.{},
     backed_off: bool = false,
     last_timeout_ms: u64 = 0,
     nack_budget: usize = std.math.maxInt(usize),
@@ -75,11 +86,12 @@ pub const Recovery = struct {
             mtu == 0 or
             mtu > std.math.maxInt(u16)) return error.InvalidConfiguration;
         if (policy != .exact and (std.math.mul(usize, maximum_entries, mtu) catch return error.InvalidConfiguration) > maximum_bytes) return error.InvalidConfiguration;
-        const slots = try allocator.alloc(Slot, maximum_entries);
-        for (slots) |*slot| slot.* = .{};
+        const pages = try allocator.alloc(?*Page, (maximum_entries + page_slots - 1) / page_slots);
+        @memset(pages, null);
         return .{
             .allocator = allocator,
-            .slots = slots,
+            .pages = pages,
+            .slot_count = maximum_entries,
             .heap = &.{},
             .blocks = &.{},
             .maximum_bytes = maximum_bytes,
@@ -90,45 +102,105 @@ pub const Recovery = struct {
     }
 
     pub fn deinit(self: *Recovery) void {
-        self.allocator.free(self.receipt_ids);
-        for (self.blocks) |block| if (block.allocated) self.allocator.free(block.data);
-        self.allocator.free(self.blocks);
-        self.allocator.free(self.heap);
-        self.allocator.free(self.slots);
+        self.releaseStorage();
+        for (self.pages) |page| if (page) |value| self.allocator.destroy(value);
+        self.allocator.free(self.pages);
         self.* = undefined;
     }
 
     pub fn clear(self: *Recovery) void {
         while (self.active_head != none) self.removeSlot(self.active_head);
         self.backed_off = false;
-        for (self.slots) |*slot| slot.* = .{};
-    }
-
-    pub fn enableReceipts(self: *Recovery) !void {
-        if (self.receipt_ids.len != 0) return;
-        self.receipt_ids = try self.allocator.alloc(u64, self.slots.len);
-        @memset(self.receipt_ids, 0);
     }
 
     pub fn setReceipt(self: *Recovery, sequence: u32, id: u64) void {
-        self.receipt_ids[sequence % self.slots.len] = id;
+        self.slotAt(@intCast(sequence % self.slot_count)).receipt = id;
+    }
+
+    fn slotAt(self: *const Recovery, index: u32) *Slot {
+        return &self.pages[index / page_slots].?.slots[index % page_slots];
+    }
+
+    fn lookup(self: *const Recovery, index: u32) ?*Slot {
+        const page = self.pages[index / page_slots] orelse return null;
+        return &page.slots[index % page_slots];
+    }
+
+    fn isOccupied(self: *const Recovery, index: u32) bool {
+        const slot = self.lookup(index) orelse return false;
+        return slot.occupied;
+    }
+
+    fn mapSlot(self: *Recovery, index: u32) !*Slot {
+        const entry = &self.pages[index / page_slots];
+        if (entry.* == null) {
+            entry.* = self.spare_page orelse blk: {
+                const page = try self.allocator.create(Page);
+                page.* = .{};
+                break :blk page;
+            };
+            self.spare_page = null;
+        }
+        return self.slotAt(index);
+    }
+
+    fn unmapIfEmpty(self: *Recovery, index: u32) void {
+        const entry = &self.pages[index / page_slots];
+        const page = entry.*.?;
+        if (page.live != 0) return;
+        entry.* = null;
+        if (self.spare_page == null) self.spare_page = page else self.allocator.destroy(page);
+    }
+
+    fn setSlot(self: *Recovery, index: u32, value: Slot) void {
+        const page = self.pages[index / page_slots].?;
+        const slot = &page.slots[index % page_slots];
+        page.live += @intFromBool(value.occupied or value.forward != none);
+        page.live -= @intFromBool(slot.occupied or slot.forward != none);
+        slot.* = value;
+    }
+
+    // Forgets where an earlier sequence moved to once its datagram moved again or is gone.
+    fn clearAlias(self: *Recovery, sequence: u32, target: u32) void {
+        if (sequence == none) return;
+        const index: u32 = @intCast(sequence % self.slot_count);
+        const slot = self.lookup(index) orelse return;
+        if (slot.occupied or slot.forward != target or slot.sequence != sequence) return;
+        self.setSlot(index, .{});
+        self.unmapIfEmpty(index);
+    }
+
+    fn releaseStorage(self: *Recovery) void {
+        for (self.blocks) |block| if (block.allocated) self.allocator.free(block.data);
+        self.allocator.free(self.blocks);
+        self.allocator.free(self.heap);
+        if (self.spare_page) |page| self.allocator.destroy(page);
+        self.blocks = &.{};
+        self.heap = &.{};
+        self.spare_page = null;
+        self.unused_head = none;
+        self.free_heads = @splat(none);
+        self.retained_bytes = 0;
+        self.allocated_blocks = 0;
     }
 
     pub fn track(self: *Recovery, raw_sequence: u32, data: []const u8, in_flight_bytes: usize, now_ms: u64, rto_ms: u32) !void {
         const sequence = uint24.normalize(raw_sequence);
         if (data.len == 0 or data.len > self.mtu or in_flight_bytes > std.math.maxInt(u16)) return error.InvalidDatagram;
-        const slot_index: u32 = @intCast(sequence % self.slots.len);
-        const slot = &self.slots[slot_index];
-        if (slot.occupied) return if (slot.sequence == sequence) error.InvalidDatagram else error.RecoveryFull;
-        if (self.count_value == self.slots.len) return error.RecoveryFull;
+        const slot_index: u32 = @intCast(sequence % self.slot_count);
+        if (self.lookup(slot_index)) |slot| if (slot.occupied) {
+            return if (slot.sequence == sequence) error.InvalidDatagram else error.RecoveryFull;
+        };
+        if (self.count_value == self.slot_count) return error.RecoveryFull;
         if (data.len > self.maximum_bytes -| self.total_bytes) return error.RecoveryBytesExceeded;
         if (self.heap_len == self.heap.len) {
-            self.heap = try self.allocator.realloc(self.heap, @min(self.slots.len, @max(8, self.heap.len *| 2)));
+            self.heap = try self.allocator.realloc(self.heap, @min(self.slot_count, @max(8, self.heap.len *| 2)));
         }
+        _ = try self.mapSlot(slot_index);
+        errdefer self.unmapIfEmpty(slot_index);
         const block_index = try self.acquireBlock(data.len);
-        errdefer self.releaseBlock(block_index);
         @memcpy(self.blocks[block_index].data[0..data.len], data);
-        slot.* = .{
+        self.setSlot(slot_index, .{
             .occupied = true,
             .sequence = sequence,
             .block_index = block_index,
@@ -136,11 +208,11 @@ pub const Recovery = struct {
             .sent_ms = now_ms,
             .deadline_ms = time.deadline(now_ms, rto_ms),
             .in_flight_bytes = @intCast(in_flight_bytes),
-        };
+            .active_next = self.active_head,
+        });
         self.total_bytes += data.len;
         self.count_value += 1;
-        slot.active_next = self.active_head;
-        if (self.active_head != none) self.slots[self.active_head].active_previous = slot_index;
+        if (self.active_head != none) self.slotAt(self.active_head).active_previous = slot_index;
         self.active_head = slot_index;
         self.heapInsert(slot_index);
     }
@@ -148,7 +220,7 @@ pub const Recovery = struct {
     pub fn untrack(self: *Recovery, raw_sequence: u32) ?usize {
         const slot = self.find(raw_sequence) orelse return null;
         const in_flight_bytes = slot.in_flight_bytes;
-        self.removeSlot(@intCast(slot.sequence % self.slots.len));
+        self.removeSlot(@intCast(slot.sequence % self.slot_count));
         return in_flight_bytes;
     }
 
@@ -162,12 +234,12 @@ pub const Recovery = struct {
         if (range_count <= self.count_value) {
             var iterator = ack.SequenceIterator.init(ranges, maximum_work);
             while (try iterator.next()) |sequence| {
-                if (self.findAcknowledged(sequence)) |index| self.ackSlot(index, now_ms, &result, self.slots[index].sequence != uint24.normalize(sequence), context, notify);
+                if (self.findAcknowledged(sequence)) |index| self.ackSlot(index, now_ms, &result, self.slotAt(index).sequence != uint24.normalize(sequence), context, notify);
             }
         } else {
             var current = self.active_head;
             while (current != none) {
-                const slot = &self.slots[current];
+                const slot = self.slotAt(current);
                 const next = slot.active_next;
                 const original = slot.previous != none and contains(ranges, slot.previous);
                 if (original or contains(ranges, slot.sequence)) self.ackSlot(current, now_ms, &result, original, context, notify);
@@ -188,8 +260,8 @@ pub const Recovery = struct {
             }
         } else {
             var current = self.active_head;
-            while (current != none and marked < self.nack_budget) : (current = self.slots[current].active_next) {
-                const slot = &self.slots[current];
+            while (current != none and marked < self.nack_budget) : (current = self.slotAt(current).active_next) {
+                const slot = self.slotAt(current);
                 if (contains(ranges, slot.sequence)) marked += @intFromBool(self.nackSlot(slot, now_ms));
             }
         }
@@ -209,7 +281,7 @@ pub const Recovery = struct {
         var inspected: usize = 0;
         var exhausted: usize = 0;
         while (inspected < maximum_work and due_count < output.len and self.heap_len != 0) {
-            const slot = &self.slots[self.heap[0]];
+            const slot = self.slotAt(self.heap[0]);
             if (slot.deadline_ms > now_ms) break;
             inspected += 1;
             if (slot.transmissions >= self.maximum_transmissions and time.elapsed(now_ms, slot.sent_ms) >= self.minimum_abandon_ms) {
@@ -242,38 +314,32 @@ pub const Recovery = struct {
 
     fn resequence(self: *Recovery, from: u32, next: *u32) *Slot {
         var sequence = uint24.normalize(next.*);
-        var to: u32 = @intCast(sequence % self.slots.len);
+        var to: u32 = @intCast(sequence % self.slot_count);
         var skipped: usize = 0;
-        while (self.slots[to].occupied and skipped < self.slots.len) : (skipped += 1) {
+        while (self.isOccupied(to) and skipped < self.slot_count) : (skipped += 1) {
             sequence = uint24.add(sequence, 1);
-            to = @intCast(sequence % self.slots.len);
+            to = @intCast(sequence % self.slot_count);
         }
-        if (skipped == self.slots.len) {
-            while (sequence % self.slots.len != from) sequence = uint24.add(sequence, 1);
-            const slot = &self.slots[from];
-            slot.previous = slot.sequence;
-            slot.sequence = sequence;
-            const data = self.blocks[slot.block_index].data;
-            data[1] = @truncate(sequence);
-            data[2] = @truncate(sequence >> 8);
-            data[3] = @truncate(sequence >> 16);
-            next.* = uint24.add(sequence, 1);
-            return slot;
+        const source = self.slotAt(from);
+        const previous = source.sequence;
+        self.clearAlias(source.previous, from);
+        const mapped = skipped != self.slot_count and if (self.mapSlot(to)) |_| true else |_| false;
+        if (!mapped) {
+            // Every slot is taken or no page is available: reuse this one with its next sequence.
+            while (sequence % self.slot_count != from) sequence = uint24.add(sequence, 1);
+            source.previous = previous;
+        } else {
+            var moved = source.*;
+            moved.previous = previous;
+            moved.forward = none;
+            self.setSlot(to, moved);
+            self.setSlot(from, .{ .sequence = previous, .forward = to });
+            self.heap[moved.heap_index] = to;
+            if (moved.active_previous == none) self.active_head = to else self.slotAt(moved.active_previous).active_next = to;
+            if (moved.active_next != none) self.slotAt(moved.active_next).active_previous = to;
         }
-        const previous = self.slots[from].sequence;
-        if (self.receipt_ids.len != 0) {
-            self.receipt_ids[to] = self.receipt_ids[from];
-            self.receipt_ids[from] = 0;
-        }
-        self.slots[to] = self.slots[from];
-        self.slots[from] = .{ .sequence = previous, .forward = to };
-        const slot = &self.slots[to];
+        const slot = if (mapped) self.slotAt(to) else source;
         slot.sequence = sequence;
-        slot.previous = previous;
-        slot.forward = none;
-        self.heap[slot.heap_index] = to;
-        if (slot.active_previous == none) self.active_head = to else self.slots[slot.active_previous].active_next = to;
-        if (slot.active_next != none) self.slots[slot.active_next].active_previous = to;
         const data = self.blocks[slot.block_index].data;
         data[1] = @truncate(sequence);
         data[2] = @truncate(sequence >> 8);
@@ -283,14 +349,14 @@ pub const Recovery = struct {
     }
 
     pub fn freeSlots(self: *const Recovery, raw_first: u32, limit: usize) usize {
-        const bound = @min(limit, self.slots.len - self.count_value);
+        const bound = @min(limit, self.slot_count - self.count_value);
         var run: usize = 0;
-        while (run < bound and !self.slots[uint24.add(raw_first, @intCast(run)) % self.slots.len].occupied) run += 1;
+        while (run < bound and !self.isOccupied(@intCast(uint24.add(raw_first, @intCast(run)) % self.slot_count))) run += 1;
         return run;
     }
 
     pub fn expedite(self: *Recovery, raw_first: u32, free: usize, now_ms: u64) bool {
-        const slot = &self.slots[uint24.add(raw_first, @intCast(free)) % self.slots.len];
+        const slot = self.lookup(@intCast(uint24.add(raw_first, @intCast(free)) % self.slot_count)) orelse return false;
         return slot.occupied and slot.transmissions == 1 and self.nackSlot(slot, now_ms);
     }
 
@@ -300,8 +366,8 @@ pub const Recovery = struct {
         self.backed_off = false;
         const limit = time.deadline(now_ms, rto_ms);
         var current = self.active_head;
-        while (current != none) : (current = self.slots[current].active_next) {
-            const slot = &self.slots[current];
+        while (current != none) : (current = self.slotAt(current).active_next) {
+            const slot = self.slotAt(current);
             if (slot.timeouts == 0) continue;
             slot.timeouts = 0;
             if (slot.deadline_ms <= limit) continue;
@@ -315,12 +381,12 @@ pub const Recovery = struct {
     pub fn probe(self: *Recovery, now_ms: u64, rto_ms: u32) void {
         if (!self.backed_off or self.heap_len == 0) return;
         const due = time.deadline(self.last_timeout_ms, rto_ms);
-        const slot = &self.slots[self.heap[0]];
+        const slot = self.slotAt(self.heap[0]);
         if (slot.deadline_ms > @max(due, now_ms)) slot.deadline_ms = @max(due, now_ms);
     }
 
     pub fn nextDeadline(self: Recovery) ?u64 {
-        return if (self.heap_len == 0) null else self.slots[self.heap[0]].deadline_ms;
+        return if (self.heap_len == 0) null else self.slotAt(self.heap[0]).deadline_ms;
     }
     pub fn count(self: Recovery) usize {
         return self.count_value;
@@ -331,45 +397,58 @@ pub const Recovery = struct {
     pub fn retainedCapacity(self: Recovery) usize {
         return self.retained_bytes;
     }
+    pub fn metadataBytes(self: Recovery) usize {
+        var pages: usize = @intFromBool(self.spare_page != null);
+        for (self.pages) |page| pages += @intFromBool(page != null);
+        return self.pages.len * @sizeOf(?*Page) + pages * @sizeOf(Page) + self.heap.len * @sizeOf(u32) + self.blocks.len * @sizeOf(Block);
+    }
     pub fn allocatedBlockCount(self: Recovery) usize {
         return self.allocated_blocks;
     }
 
     fn find(self: *Recovery, raw_sequence: u32) ?*Slot {
         const sequence = uint24.normalize(raw_sequence);
-        const slot = &self.slots[sequence % self.slots.len];
+        const slot = self.lookup(@intCast(sequence % self.slot_count)) orelse return null;
         return if (slot.occupied and slot.sequence == sequence) slot else null;
     }
 
     fn findAcknowledged(self: *Recovery, raw_sequence: u32) ?u32 {
         const sequence = uint24.normalize(raw_sequence);
-        const index: u32 = @intCast(sequence % self.slots.len);
-        const slot = self.slots[index];
+        const index: u32 = @intCast(sequence % self.slot_count);
+        const slot = self.lookup(index) orelse return null;
         if (slot.occupied) return if (slot.sequence == sequence or slot.previous == sequence) index else null;
         if (slot.forward == none or slot.sequence != sequence) return null;
-        const target = self.slots[slot.forward];
+        const target = self.slotAt(slot.forward);
         return if (target.occupied and target.previous == sequence) slot.forward else null;
     }
 
     fn removeSlot(self: *Recovery, slot_index: u32) void {
-        if (self.receipt_ids.len != 0) self.receipt_ids[slot_index] = 0;
-        const slot = &self.slots[slot_index];
-        if (slot.active_previous == none) self.active_head = slot.active_next else self.slots[slot.active_previous].active_next = slot.active_next;
-        if (slot.active_next != none) self.slots[slot.active_next].active_previous = slot.active_previous;
+        const slot = self.slotAt(slot_index);
+        if (slot.active_previous == none) self.active_head = slot.active_next else self.slotAt(slot.active_previous).active_next = slot.active_next;
+        if (slot.active_next != none) self.slotAt(slot.active_next).active_previous = slot.active_previous;
         self.heapRemove(slot.heap_index);
         self.releaseBlock(slot.block_index);
         self.total_bytes -= @as(usize, slot.data_len);
         self.count_value -= 1;
-        slot.* = .{};
+        const previous = slot.previous;
+        self.setSlot(slot_index, .{});
+        self.unmapIfEmpty(slot_index);
+        self.clearAlias(previous, slot_index);
+        if (self.count_value == 0) {
+            self.backed_off = false;
+            if (self.retained_bytes > idle_retained_bytes) self.releaseStorage();
+        }
     }
 
     // Original-send ACKs can measure RTT after one resend.
     fn ackSlot(self: *Recovery, slot_index: u32, now_ms: u64, result: *Acknowledged, original: bool, context: ?*anyopaque, notify: ?*const fn (*anyopaque, u64) void) void {
-        const slot = &self.slots[slot_index];
+        const slot = self.slotAt(slot_index);
         result.packets += 1;
         result.bytes +|= slot.in_flight_bytes;
-        if (slot.transmissions == 1 or (original and slot.transmissions == 2)) result.rtt_sample_ms = time.elapsed(now_ms, slot.sent_ms);
-        if (notify) |callback| if (self.receipt_ids.len != 0 and self.receipt_ids[slot_index] != 0) callback(context.?, self.receipt_ids[slot_index]);
+        if (slot.transmissions == 1 or (original and slot.transmissions == 2)) {
+            result.rtt_sample_ms = time.elapsed(now_ms, slot.sent_ms);
+        }
+        if (notify) |callback| if (slot.receipt != 0) callback(context.?, slot.receipt);
         self.removeSlot(slot_index);
     }
 
@@ -392,9 +471,9 @@ pub const Recovery = struct {
     fn acquireBlock(self: *Recovery, len: usize) !u32 {
         const desired = self.desiredCapacity(len);
         if (self.takeFree(desired.class, desired.capacity)) |index| return index;
-        if (self.unused_head == none and self.blocks.len < self.slots.len) {
+        if (self.unused_head == none and self.blocks.len < self.slot_count) {
             const old_len = self.blocks.len;
-            const capacity = @min(self.slots.len, @max(8, old_len *| 2));
+            const capacity = @min(self.slot_count, @max(8, old_len *| 2));
             self.blocks = try self.allocator.realloc(self.blocks, capacity);
             for (self.blocks[old_len..], old_len..) |*block, index| {
                 block.* = .{ .next = if (index + 1 < capacity) @intCast(index + 1) else none };
@@ -474,7 +553,7 @@ pub const Recovery = struct {
         const index: u32 = @intCast(self.heap_len);
         self.heap[self.heap_len] = slot_index;
         self.heap_len += 1;
-        self.slots[slot_index].heap_index = index;
+        self.slotAt(slot_index).heap_index = index;
         self.siftUp(index);
     }
     fn heapRemove(self: *Recovery, raw_index: u32) void {
@@ -483,7 +562,7 @@ pub const Recovery = struct {
         if (index == self.heap_len) return;
         const moved = self.heap[self.heap_len];
         self.heap[index] = moved;
-        self.slots[moved].heap_index = @intCast(index);
+        self.slotAt(moved).heap_index = @intCast(index);
         if (index != 0 and self.less(moved, self.heap[(index - 1) / 2])) self.siftUp(@intCast(index)) else self.siftDown(@intCast(index));
     }
     fn siftUp(self: *Recovery, raw_index: u32) void {
@@ -509,12 +588,12 @@ pub const Recovery = struct {
     }
     fn swapHeap(self: *Recovery, a: usize, b: usize) void {
         std.mem.swap(u32, &self.heap[a], &self.heap[b]);
-        self.slots[self.heap[a]].heap_index = @intCast(a);
-        self.slots[self.heap[b]].heap_index = @intCast(b);
+        self.slotAt(self.heap[a]).heap_index = @intCast(a);
+        self.slotAt(self.heap[b]).heap_index = @intCast(b);
     }
     fn less(self: Recovery, a: u32, b: u32) bool {
-        const left = self.slots[a];
-        const right = self.slots[b];
+        const left = self.slotAt(a);
+        const right = self.slotAt(b);
         return left.deadline_ms < right.deadline_ms or (left.deadline_ms == right.deadline_ms and left.sequence < right.sequence);
     }
 };
@@ -878,7 +957,7 @@ test "an ACK clears the timeout backoff of everything still waiting" {
     defer value.deinit();
     const silent_until = value.nextDeadline().?;
     try std.testing.expect(silent_until >= 6200);
-    const acked = value.slots[value.heap[0]].sequence;
+    const acked = value.slotAt(value.heap[0]).sequence;
     try std.testing.expectEqual(@as(usize, 1), (try value.acknowledge(&.{.{ .first = acked, .last = acked }}, 3200, 16)).packets);
     value.resetBackoff(3200, 100);
     try std.testing.expectEqual(@as(?u64, 3300), value.nextDeadline());
@@ -911,4 +990,69 @@ test "NACK budgets leave excess packets to their timers" {
     var due: [16]Due = undefined;
     try std.testing.expectEqual(@as(usize, 5), value.collectDue(10, 100, &due, 16).items.len);
     try std.testing.expectEqual(@as(usize, 3), value.collectDue(100, 100, &due, 16).items.len);
+}
+
+test "slot pages follow the datagrams in flight" {
+    var value = try Recovery.init(std.testing.allocator, 1024, 1024 * 64, 8, 64);
+    defer value.deinit();
+    const Pages = struct {
+        fn mapped(recovery: Recovery) usize {
+            var count: usize = 0;
+            for (recovery.pages) |page| count += @intFromBool(page != null);
+            return count;
+        }
+    };
+    var next: u32 = 0xffff00;
+    var due: [1]Due = undefined;
+    for (0..4096) |round| {
+        const sequence = next;
+        try value.track(sequence, "\x84\x00\x00\x00x", 5, round, 10);
+        next = uint24.add(next, 1);
+        // Leave an alias behind on some rounds.
+        if (round % 3 == 0) _ = value.collectDueResequenced(round + 10, 10, &due, 1, &next);
+        try std.testing.expect(Pages.mapped(value) <= 2);
+        const newest = uint24.sub(next, 1);
+        const acked = if (round % 6 == 0) sequence else newest;
+        try std.testing.expectEqual(@as(usize, 1), (try value.acknowledge(&.{.{ .first = acked, .last = acked }}, round + 11, 1024)).packets);
+        try std.testing.expectEqual(@as(usize, 0), Pages.mapped(value));
+    }
+}
+
+test "a drained burst returns its memory" {
+    var value = try Recovery.init(std.testing.allocator, 1024, 1024 * 1464, 8, 1464);
+    defer value.deinit();
+    const wire: [1464]u8 = @splat(0x84);
+    for (0..1000) |sequence| try value.track(@intCast(sequence), &wire, wire.len, 0, 10);
+    try std.testing.expectEqual(@as(usize, 1000), (try value.acknowledge(&.{.{ .first = 0, .last = 999 }}, 5, 4096)).packets);
+    try std.testing.expectEqual(@as(usize, 0), value.retainedCapacity());
+    try std.testing.expectEqual(@as(usize, 0), value.blocks.len);
+    try value.track(1000, &wire, wire.len, 0, 10);
+    try std.testing.expectEqual(@as(usize, 1), value.count());
+}
+
+fn checkResendAllocationFailures(allocator: std.mem.Allocator) !void {
+    var value = try Recovery.init(allocator, 128, 128 * 64, 8, 64);
+    defer value.deinit();
+    for (0..32) |sequence| try value.track(@intCast(sequence), "\x84\x00\x00\x00x", 5, 0, 10);
+    var next: u32 = 32;
+    var due: [32]Due = undefined;
+    // Resends must work even when no page can be allocated.
+    try std.testing.expectEqual(@as(usize, 32), value.collectDueResequenced(10, 10, &due, 32, &next).items.len);
+    for (due) |item| try std.testing.expectEqual(@as(usize, 1), (try value.acknowledge(&.{.{ .first = item.sequence, .last = item.sequence }}, 20, 1)).packets);
+    try std.testing.expectEqual(@as(usize, 0), value.count());
+}
+
+test "resends survive page allocation failures" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var value = try Recovery.init(failing.allocator(), 128, 128 * 64, 8, 64);
+    defer value.deinit();
+    try value.track(0, "\x84\x00\x00\x00x", 5, 0, 10);
+    var next: u32 = 40;
+    var due: [1]Due = undefined;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectEqual(@as(usize, 1), value.collectDueResequenced(10, 10, &due, 1, &next).items.len);
+    try std.testing.expectEqual(@as(u32, 128), due[0].sequence);
+    try std.testing.expectEqual(@as(usize, 1), (try value.acknowledge(&.{.{ .first = 0, .last = 0 }}, 20, 1)).packets);
+    failing.fail_index = std.math.maxInt(usize);
+    try checkResendAllocationFailures(std.testing.allocator);
 }

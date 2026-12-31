@@ -241,6 +241,7 @@ pub const Core = struct {
     congestion_state: congestion.Controller,
     rtt_state: rtt.Estimator,
     ack_records: []ack.Record,
+    owns_ack_records: bool,
     send_owner: u64,
     send_receipts: std.AutoHashMapUnmanaged(outbound_queue.Id, ReceiptState) = .empty,
     emitting_receipt: ?outbound_queue.Id = null,
@@ -260,8 +261,19 @@ pub const Core = struct {
     }
     pub fn initWithOverhead(allocator: std.mem.Allocator, mtu: u16, config: Config, ip_udp_overhead: u16) !Core {
         try config.validate();
+        const ack_records = try allocator.alloc(ack.Record, config.batching.maximum_ack_records);
+        errdefer allocator.free(ack_records);
+        var self = try initShared(allocator, mtu, config, ip_udp_overhead, ack_records);
+        self.owns_ack_records = true;
+        return self;
+    }
+    /// ack_records is decoding space needed only during processIncoming, so sessions on one thread can share it.
+    pub fn initShared(allocator: std.mem.Allocator, mtu: u16, config: Config, ip_udp_overhead: u16, ack_records: []ack.Record) !Core {
+        try config.validate();
         if (mtu < config.protocol.minimum_mtu or mtu > config.protocol.maximum_mtu) return error.InvalidMtu;
-        const transmitter_state = try transmitter.Transmitter.initWithOverhead(mtu, config, ip_udp_overhead);
+        if (ack_records.len < config.batching.maximum_ack_records) return error.InvalidConfiguration;
+        var transmitter_state = try transmitter.Transmitter.initWithOverhead(allocator, mtu, config, ip_udp_overhead);
+        errdefer transmitter_state.deinit();
         var receiver_state = try receiver.Receiver.init(allocator, config);
         errdefer receiver_state.deinit();
         var recovery_state = try recovery.Recovery.init(allocator, config.session.maximum_retransmissions, config.session.maximum_recovery_bytes, 8, transmitter_state.datagramMtu());
@@ -276,7 +288,6 @@ pub const Core = struct {
             config.session.reserved_control_queue_bytes,
         );
         errdefer outbound_state.deinit();
-        const ack_records = try allocator.alloc(ack.Record, config.batching.maximum_ack_records);
         return .{
             .allocator = allocator,
             .config = config,
@@ -287,6 +298,7 @@ pub const Core = struct {
             .congestion_state = try congestion.Controller.init(mtu),
             .rtt_state = try rtt.Estimator.init(config.timing.minimum_rto_ms, config.timing.maximum_rto_ms),
             .ack_records = ack_records,
+            .owns_ack_records = false,
             .send_owner = next_send_owner.fetchAdd(1, .monotonic),
         };
     }
@@ -295,7 +307,8 @@ pub const Core = struct {
         self.receiver_state.deinit();
         self.recovery_state.deinit();
         self.outbound_state.deinit();
-        self.allocator.free(self.ack_records);
+        self.transmitter_state.deinit();
+        if (self.owns_ack_records) self.allocator.free(self.ack_records);
         self.* = undefined;
     }
 
@@ -431,7 +444,6 @@ pub const Core = struct {
         if (!reliability.hasReliableIndex() or !reliability.supportedForSend()) return error.UnsupportedReceiptReliability;
         const fragments = try self.transmitter_state.fragmentCount(payload.len, reliability, channel);
         if (self.send_receipts.count() >= self.config.session.maximum_queued_outbound_packets) return error.SendReceiptQueueFull;
-        try self.recovery_state.enableReceipts();
         try self.send_receipts.ensureUnusedCapacity(self.allocator, 1);
         const handle = try self.enqueueOutbound(.application, payload, reliability, channel);
         self.outbound_state.requestReceipt(.application);
@@ -815,7 +827,6 @@ test "receipt limits cancellation shutdown and untracked packing are independent
     config.session.reserved_control_queue_packets = 1;
     var core = try Core.init(std.testing.allocator, 576, config);
     defer core.deinit();
-    try std.testing.expectEqual(@as(usize, 0), core.recovery_state.receipt_ids.len);
     const canceled = try core.enqueueWithReceipt("a", .reliable, 0);
     try std.testing.expectEqual(.canceled, core.cancelOutbound(canceled));
     const sent = try core.enqueueWithReceipt("b", .reliable, 0);
@@ -963,7 +974,7 @@ test "queued compatible messages share one datagram" {
     try std.testing.expectEqual(@as(usize, 2), collector.frames);
     try std.testing.expectEqual(@as(usize, 1), core.outbound_state.count(.application));
     try std.testing.expectEqual(@as(u32, 2), core.transmitter_state.reliable_index);
-    try std.testing.expectEqual(@as(u32, 2), core.transmitter_state.order_indices[3]);
+    try std.testing.expectEqual(@as(u32, 2), core.transmitter_state.channels[3].order);
 }
 
 test "failed packed send keeps the queue and protocol indices" {
@@ -984,7 +995,7 @@ test "failed packed send keeps the queue and protocol indices" {
     try std.testing.expectEqual(@as(usize, 2), core.outbound_state.count(.application));
     try std.testing.expectEqual(@as(u32, 0), core.transmitter_state.datagram_sequence);
     try std.testing.expectEqual(@as(u32, 0), core.transmitter_state.reliable_index);
-    try std.testing.expectEqual(@as(u32, 0), core.transmitter_state.order_indices[1]);
+    try std.testing.expectEqual(@as(u32, 0), core.transmitter_state.channels[1].order);
     try std.testing.expectEqual(available, core.congestion_state.available());
 }
 
@@ -1069,9 +1080,9 @@ test "recovery slot collisions apply backpressure instead of failing sends" {
         const seq: u32 = @intCast(sequence);
         _ = try core.processIncoming(try datagram.encodeControl(.ack, &.{.{ .first = seq, .last = seq }}, &wire), 1, &unused, Discard.deliver);
     }
-    const order_index = core.transmitter_state.order_indices[0];
+    const order_index = core.transmitter_state.channels[0].order;
     try std.testing.expectError(error.CongestionWindowFull, core.send("blocked", .reliable_ordered, 0, &scratch, 1, &collector, Collector.emit));
-    try std.testing.expectEqual(order_index, core.transmitter_state.order_indices[0]);
+    try std.testing.expectEqual(order_index, core.transmitter_state.channels[0].order);
     try std.testing.expectEqual(@as(?u64, 1), core.nextRetransmissionDeadline());
     try std.testing.expectEqual(@as(u64, 1), core.lost_datagrams);
     var large: [1200]u8 = @splat(1);
@@ -1125,9 +1136,9 @@ test "immediate application sends cannot bypass queued progress" {
 
     _ = try core.sendControl("control", .unreliable, 0, &scratch, 0, &collector, Collector.emit);
     _ = try core.flushOutbound(.application, &scratch, 1, 0, &collector, Collector.emit);
-    const order_index = core.transmitter_state.order_indices[0];
+    const order_index = core.transmitter_state.channels[0].order;
     try std.testing.expectError(error.OutboundQueuePending, core.send("later", .reliable_ordered, 0, &scratch, 0, &collector, Collector.emit));
-    try std.testing.expectEqual(order_index, core.transmitter_state.order_indices[0]);
+    try std.testing.expectEqual(order_index, core.transmitter_state.channels[0].order);
     try std.testing.expectEqual(@as(usize, 2), collector.count);
 }
 

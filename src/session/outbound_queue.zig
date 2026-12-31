@@ -4,6 +4,7 @@ const payload_mod = @import("../payload.zig");
 const frame = @import("../protocol/frame.zig");
 
 const none = std.math.maxInt(u32);
+const idle_slots = 16;
 
 pub const Lane = enum(u1) { control, application };
 pub const Id = u64;
@@ -145,7 +146,15 @@ pub const Queue = struct {
         slot.occupied = false;
         slot.next = self.free_head;
         self.free_head = index;
+        self.releaseIdle();
         return message;
+    }
+
+    fn releaseIdle(self: *Queue) void {
+        if (self.countAll() != 0 or self.slots.len <= idle_slots) return;
+        self.allocator.free(self.slots);
+        self.slots = &.{};
+        self.free_head = none;
     }
 
     /// Invalidated by any queue mutation.
@@ -179,6 +188,7 @@ pub const Queue = struct {
                 slot.occupied = false;
                 slot.next = self.free_head;
                 self.free_head = index;
+                self.releaseIdle();
                 return message;
             }
             previous = index;

@@ -4,6 +4,8 @@ const uint24 = @import("../util/uint24.zig");
 
 const empty_ref = std.math.maxInt(u32);
 const class_count = 4;
+/// Storage kept once nothing is buffered. More than this is returned to the allocator.
+const idle_retained_bytes = 8 * 1024;
 const class_sizes = [class_count]usize{ 64, 256, 576, 1200 };
 
 const Channel = struct {
@@ -112,7 +114,7 @@ pub const Store = struct {
         const state = self.channels[channel];
         if (state.ring.len == 0) return null;
         const index = uint24.normalize(raw_index);
-        const packet_ref = state.ring[index % self.maximum_window];
+        const packet_ref = state.ring[index % state.ring.len];
         if (packet_ref == empty_ref) return null;
         const packet = self.packets[packet_ref];
         if (packet.channel != channel or packet.index != index) return null;
@@ -135,14 +137,10 @@ pub const Store = struct {
         if (self.packet_count == self.maximum_entries) return error.OrderQueueFull;
         if (payload.len > self.maximum_bytes -| self.total_bytes) return error.OrderBytesExceeded;
 
-        if (self.channels[channel].ring.len == 0) {
-            const ring = try self.allocator.alloc(u32, self.maximum_window);
-            @memset(ring, empty_ref);
-            self.channels[channel].ring = ring;
-        }
+        try self.reserveRing(&self.channels[channel], forward);
         const packet_ref = try self.acquirePacket(payload.len);
         errdefer self.releasePacket(packet_ref);
-        const ring_slot = index % self.maximum_window;
+        const ring_slot = index % self.channels[channel].ring.len;
         const previous_ref = self.channels[channel].ring[ring_slot];
         if (previous_ref != empty_ref) {
             const previous = self.packets[previous_ref];
@@ -165,7 +163,7 @@ pub const Store = struct {
         const state = &self.channels[channel];
         if (state.ring.len == 0) return null;
         const index = state.expected;
-        const ring_slot = index % self.maximum_window;
+        const ring_slot = index % state.ring.len;
         const packet_ref = state.ring[ring_slot];
         if (packet_ref == empty_ref) return null;
         const packet = &self.packets[packet_ref];
@@ -177,6 +175,35 @@ pub const Store = struct {
         self.packet_count -= 1;
         self.total_bytes -= data.len;
         return .{ .owner = self, .packet_ref = packet_ref, .bytes = data };
+    }
+
+    // Slots cover [expected, expected + ring.len), so the ring only grows with the size of the gap.
+    fn reserveRing(self: *Store, channel: *Channel, forward: u32) !void {
+        if (forward < channel.ring.len) return;
+        const len = @min(self.maximum_window, @max(64, std.math.ceilPowerOfTwoAssert(usize, @as(usize, forward) + 1)));
+        const ring = try self.allocator.alloc(u32, len);
+        @memset(ring, empty_ref);
+        for (channel.ring) |packet_ref| {
+            if (packet_ref != empty_ref) ring[self.packets[packet_ref].index % len] = packet_ref;
+        }
+        self.allocator.free(channel.ring);
+        channel.ring = ring;
+    }
+
+    fn releaseIdle(self: *Store) void {
+        if (self.packet_count != 0 or self.retained_bytes + self.packets.len * @sizeOf(Packet) <= idle_retained_bytes) return;
+        // A popped payload may still be borrowed.
+        for (self.packets) |packet| if (packet.data_len != 0) return;
+        for (self.packets) |packet| if (packet.storage.len != 0) self.allocator.free(packet.storage);
+        self.allocator.free(self.packets);
+        self.packets = &.{};
+        self.free_head = empty_ref;
+        self.class_heads = @splat(empty_ref);
+        self.retained_bytes = 0;
+        for (self.channels) |*channel| {
+            self.allocator.free(channel.ring);
+            channel.ring = &.{};
+        }
     }
 
     fn acquirePacket(self: *Store, len: usize) !u32 {
@@ -213,6 +240,7 @@ pub const Store = struct {
         const packet = &self.packets[packet_ref];
         packet.occupied = false;
         packet.data_len = 0;
+        defer self.releaseIdle();
         if (packet.class_index < class_count) {
             packet.next = self.class_heads[packet.class_index];
             self.class_heads[packet.class_index] = packet_ref;

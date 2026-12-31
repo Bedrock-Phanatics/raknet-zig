@@ -75,8 +75,8 @@ pub fn main(init: std.process.Init) !void {
     const frame_encode_ns: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
     start = std.Io.Clock.awake.now(io);
 
-    var slots: [4096]bool = undefined;
-    var window = try receive_window.Window.init(&slots, 0);
+    var slots: [receive_window.Window.wordCount(4096)]usize = undefined;
+    var window = try receive_window.Window.init(&slots, 4096, 0);
     for (0..iterations) |i| {
         const index: u32 = @intCast(i & 0xffffff);
         _ = window.add(index, 256);

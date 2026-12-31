@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 
 const Config = @import("../config.zig").Config;
 const net_address = @import("address.zig");
+const ack = @import("../protocol/ack.zig");
 const backend = @import("socket.zig");
 const connected = @import("../protocol/connected.zig");
 const frame = @import("../protocol/frame.zig");
@@ -149,12 +150,40 @@ const SessionTotals = struct {
     }
 };
 
+/// Working space that is only live inside one call, so all sessions of a listener share it.
+pub const SharedScratch = struct {
+    allocator: std.mem.Allocator,
+    ack_records: []ack.Record,
+    wire: []u8,
+    receipts: receipt_batch.Workspace,
+
+    pub fn init(allocator: std.mem.Allocator, config: Config) !SharedScratch {
+        const ack_records = try allocator.alloc(ack.Record, config.batching.maximum_ack_records);
+        errdefer allocator.free(ack_records);
+        const wire = try allocator.alloc(u8, config.protocol.maximum_mtu);
+        errdefer allocator.free(wire);
+        return .{
+            .allocator = allocator,
+            .ack_records = ack_records,
+            .wire = wire,
+            .receipts = try receipt_batch.Workspace.init(allocator, config.batching.maximum_ack_records, config.protocol.maximum_mtu),
+        };
+    }
+    pub fn deinit(self: *SharedScratch) void {
+        self.receipts.deinit();
+        self.allocator.free(self.wire);
+        self.allocator.free(self.ack_records);
+        self.* = undefined;
+    }
+};
+
 pub const Session = struct {
     allocator: std.mem.Allocator,
     socket: *backend.Socket,
     address: std.Io.net.IpAddress,
     key: EndpointKey,
     core: core_mod.Core,
+    /// Borrowed from the listener.
     scratch: []u8,
     receipts: receipt_batch.Batch,
     ack_deadline_ms: ?u64 = null,
@@ -182,17 +211,15 @@ pub const Session = struct {
         mtu: u16,
         now_ms: u64,
         handshake_timeout_ms: u32,
-        ack_capacity: usize,
+        shared: *SharedScratch,
         config: Config,
     ) !*Session {
         const self = try allocator.create(Session);
         errdefer allocator.destroy(self);
         const overhead = net_address.ipUdpOverhead(address);
-        var core = try core_mod.Core.initWithOverhead(allocator, mtu, config, overhead);
+        var core = try core_mod.Core.initShared(allocator, mtu, config, overhead, shared.ack_records);
         errdefer core.deinit();
-        const scratch = try allocator.alloc(u8, core.transmitter_state.datagramMtu());
-        errdefer allocator.free(scratch);
-        var receipts = try receipt_batch.Batch.init(allocator, @min(ack_capacity, config.batching.maximum_ack_records), mtu - overhead, config.protocol.maximum_acknowledged_datagrams);
+        var receipts = try receipt_batch.Batch.init(allocator, &shared.receipts, config.batching.maximum_ack_records, mtu - overhead, config.protocol.maximum_acknowledged_datagrams);
         errdefer receipts.deinit();
         self.* = .{
             .allocator = allocator,
@@ -200,7 +227,7 @@ pub const Session = struct {
             .address = address,
             .key = key,
             .core = core,
-            .scratch = scratch,
+            .scratch = shared.wire[0..core.transmitter_state.datagramMtu()],
             .receipts = receipts,
             .deadlines = deadlines,
             .client_guid = client_guid,
@@ -214,7 +241,6 @@ pub const Session = struct {
     fn destroy(self: *Session) void {
         self.core.deinit();
         self.receipts.deinit();
-        self.allocator.free(self.scratch);
         self.allocator.destroy(self);
     }
     pub fn setUserData(self: *Session, ptr: ?*anyopaque) void {
@@ -473,7 +499,7 @@ pub const Listener = struct {
     accepting: bool = true,
     closed_socket: ?struct { address: std.Io.net.IpAddress, buffers: backend.BufferSizes, traffic: backend.Traffic } = null,
     handshake_timeout_ms: u32,
-    ack_capacity: usize,
+    shared: SharedScratch,
     timer_visits: u64 = 0,
     timer_lateness_ms: u64 = 0,
     maximum_timer_lateness_ms: u64 = 0,
@@ -514,6 +540,8 @@ pub const Listener = struct {
         errdefer allocator.free(timer_entries);
         var send_batch = try backend.SendBatch.init(allocator, 64, options.config.protocol.maximum_datagram_size);
         errdefer send_batch.deinit();
+        var shared = try SharedScratch.init(allocator, options.config);
+        errdefer shared.deinit();
         var deadlines = try deadline_queue.Queue.init(allocator, options.config.listener.maximum_connections);
         errdefer deadlines.deinit();
         var random: [80]u8 = undefined;
@@ -538,7 +566,7 @@ pub const Listener = struct {
             .handshake_output = handshake_output,
             .send_batch = send_batch,
             .handshake_timeout_ms = options.handshake_timeout_ms,
-            .ack_capacity = options.config.batching.maximum_ack_records,
+            .shared = shared,
         };
         self.handshake_handler = try handshake.Handler.init(
             guid,
@@ -649,6 +677,7 @@ pub const Listener = struct {
         std.debug.assert(self.session_quota.used_bytes == 0);
         self.deadlines.deinit();
         self.send_batch.deinit();
+        self.shared.deinit();
         self.allocator.free(self.timer_entries);
         self.allocator.free(self.frame_scratch);
         self.allocator.free(self.handshake_output);
@@ -761,7 +790,7 @@ pub const Listener = struct {
                         accepted.mtu,
                         now_ms,
                         self.handshake_timeout_ms,
-                        self.ack_capacity,
+                        &self.shared,
                         self.config,
                     ) catch {
                         stats.rate_limited_or_dropped += 1;
@@ -1132,7 +1161,8 @@ test "listener answers an offline ping over loopback" {
         }
     };
     var sender: Sender = .{ .socket = &client, .destination = listener.socket.value.address };
-    var transmitter = try transmitter_mod.Transmitter.init(mtu, .{});
+    var transmitter = try transmitter_mod.Transmitter.init(std.testing.allocator, mtu, .{});
+    defer transmitter.deinit();
     var send_scratch: [1492]u8 = undefined;
     var control: [512]u8 = undefined;
     const connection_request = try connected.encodeConnectionRequest(0x8000_0000_0000_0001, 1000, &control);
@@ -1266,7 +1296,7 @@ const CloseHarness = struct {
     fn open(listener: *Listener, peer: *backend.Socket) !*Session {
         const key = endpointKey(peer.value.address);
         const allocator = listener.session_quota.allocator();
-        const session = try Session.create(allocator, &listener.socket, &listener.deadlines, peer.value.address, key, 1, 576, time.nowMilliseconds(listener.io), 1000, 8, listener.config);
+        const session = try Session.create(allocator, &listener.socket, &listener.deadlines, peer.value.address, key, 1, 576, time.nowMilliseconds(listener.io), 1000, &listener.shared, listener.config);
         errdefer session.destroy();
         try listener.sessions.put(allocator, key, session);
         session.state = .connected;
@@ -1581,7 +1611,8 @@ test "remote disconnect during a local close removes the session promptly" {
             self.len = wire.len;
         }
     };
-    var remote = try transmitter_mod.Transmitter.init(576, .{});
+    var remote = try transmitter_mod.Transmitter.init(std.testing.allocator, 576, .{});
+    defer remote.deinit();
     var collector: Collector = .{};
     var scratch: [576]u8 = undefined;
     _ = try remote.send(&.{@backingInt(offline.Id.disconnect_notification)}, .reliable_ordered, 0, &scratch, &collector, Collector.emit);
@@ -1617,7 +1648,9 @@ test "ACK delay schedules while NACK remains urgent" {
     var config: Config = .{};
     config.timing.maximum_ack_delay_ms = 5;
     const key = endpointKey(socket.value.address);
-    const session = try Session.create(std.testing.allocator, &socket, &deadlines, socket.value.address, key, 1, 576, 100, 1000, 8, config);
+    var shared = try SharedScratch.init(std.testing.allocator, config);
+    defer shared.deinit();
+    const session = try Session.create(std.testing.allocator, &socket, &deadlines, socket.value.address, key, 1, 576, 100, 1000, &shared, config);
     defer session.destroy();
     try session.queueReceipt(.{ .acknowledge = 1 }, 100);
     try std.testing.expectEqual(@as(?u64, 105), session.ack_deadline_ms);
@@ -1643,7 +1676,8 @@ test "incoming callback sends and receipts update the global deadline once" {
             bytes.appendSlice(std.testing.allocator, wire) catch return error.OutOfMemory;
         }
     };
-    var transmitter = try transmitter_mod.Transmitter.init(576, .{});
+    var transmitter = try transmitter_mod.Transmitter.init(std.testing.allocator, 576, .{});
+    defer transmitter.deinit();
     var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(std.testing.allocator);
     var scratch: [576]u8 = undefined;
@@ -1668,7 +1702,9 @@ test "every due session timer runs when several are due together" {
     var deadlines = try deadline_queue.Queue.init(std.testing.allocator, 1);
     defer deadlines.deinit();
     const key = endpointKey(socket.value.address);
-    const session = try Session.create(std.testing.allocator, &socket, &deadlines, socket.value.address, key, 1, 576, 0, 1000, 8, .{});
+    var shared = try SharedScratch.init(std.testing.allocator, .{});
+    defer shared.deinit();
+    const session = try Session.create(std.testing.allocator, &socket, &deadlines, socket.value.address, key, 1, 576, 0, 1000, &shared, .{});
     defer session.destroy();
     try session.core.trackSent(0, "\x84\x00\x00\x00\x00\x00\x08\x01", 8, 0);
     try session.queueReceipt(.{ .acknowledge = 1 }, 0);
