@@ -387,3 +387,18 @@ test "reliable ordered streams survive seeded impairment scenarios" {
         return err;
     };
 }
+
+test "a backlog drains soon after lost acknowledgements return" {
+    // A sender that kept its backed-off timers and tiny window would need several more seconds.
+    for ([_]u64{ 2_000, 4_000, 8_000, 12_000 }) |outage| for ([_]u64{ 20, 100 }) |ack_delay| simulate(.{
+        .name = "acknowledgement blackout",
+        .seed = outage,
+        .reverse_outage = outage,
+        .chatter_interval = 50,
+        .ack_delay = ack_delay,
+        .limit = outage + 1_000 + 25 * ack_delay,
+    }) catch |err| {
+        std.debug.print("blackout of {d} ms with {d} ms acks failed\n", .{ outage, ack_delay });
+        return err;
+    };
+}

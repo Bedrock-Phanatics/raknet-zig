@@ -382,6 +382,8 @@ pub const Recovery = struct {
         if (!self.backed_off or self.heap_len == 0) return;
         const due = time.deadline(self.last_timeout_ms, rto_ms);
         const slot = self.slotAt(self.heap[0]);
+        // A datagram that never timed out already waits a single RTO.
+        if (slot.timeouts == 0) return;
         if (slot.deadline_ms > @max(due, now_ms)) slot.deadline_ms = @max(due, now_ms);
     }
 
@@ -441,12 +443,13 @@ pub const Recovery = struct {
     }
 
     // Original-send ACKs can measure RTT after one resend.
+    // A batched ACK is as late as its oldest datagram, which is what the RTO must outlast.
     fn ackSlot(self: *Recovery, slot_index: u32, now_ms: u64, result: *Acknowledged, original: bool, context: ?*anyopaque, notify: ?*const fn (*anyopaque, u64) void) void {
         const slot = self.slotAt(slot_index);
         result.packets += 1;
         result.bytes +|= slot.in_flight_bytes;
         if (slot.transmissions == 1 or (original and slot.transmissions == 2)) {
-            result.rtt_sample_ms = time.elapsed(now_ms, slot.sent_ms);
+            result.rtt_sample_ms = @max(result.rtt_sample_ms orelse 0, time.elapsed(now_ms, slot.sent_ms));
         }
         if (notify) |callback| if (slot.receipt != 0) callback(context.?, slot.receipt);
         self.removeSlot(slot_index);
