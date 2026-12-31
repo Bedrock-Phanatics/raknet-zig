@@ -29,6 +29,7 @@ pub const ProtocolLimits = struct {
 pub const SessionLimits = struct {
     maximum_retransmissions: usize = 1024,
     maximum_recovery_bytes: usize = 16 * 1024 * 1024,
+    maximum_nack_retransmissions_per_second: usize = 1024,
     maximum_ordered_packets: usize = 4096,
     maximum_ordered_bytes: usize = 16 * 1024 * 1024,
     maximum_concurrent_splits: usize = 64,
@@ -40,7 +41,7 @@ pub const SessionLimits = struct {
     reserved_control_queue_bytes: usize = 64 * 1024,
 
     fn validate(self: SessionLimits) !void {
-        if (self.maximum_retransmissions == 0 or self.maximum_recovery_bytes == 0) return error.InvalidConfiguration;
+        if (self.maximum_retransmissions == 0 or self.maximum_recovery_bytes == 0 or self.maximum_nack_retransmissions_per_second == 0) return error.InvalidConfiguration;
         if (self.maximum_ordered_packets == 0 or self.maximum_ordered_bytes == 0 or self.maximum_concurrent_splits == 0) return error.InvalidConfiguration;
         if (self.maximum_queued_outbound_packets == 0 or
             self.maximum_queued_outbound_packets >= std.math.maxInt(u32) or

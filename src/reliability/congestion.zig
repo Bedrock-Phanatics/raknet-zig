@@ -29,23 +29,28 @@ pub const Controller = struct {
         self.in_flight -|= bytes;
         if (self.recovering and uint24.isNewer(sequence, self.recovery_until)) self.recovering = false;
         if (self.window < self.threshold) self.window +|= @min(@as(u64, bytes), @as(u64, self.mtu) *| packets) else {
-            const increase = @max(@as(u64, 1), (@as(u64, self.mtu) * self.mtu) / @max(self.window, 1));
-            self.window +|= increase;
+            // One ACK can cover many datagrams, so grow by bytes rather than by ACK.
+            const credited = @min(@as(u64, bytes), self.window);
+            self.window +|= @max(@as(u64, 1), credited * self.mtu / @max(self.window, 1));
         }
     }
     pub fn lost(self: *Controller, newest_sent: u32) void {
         if (self.recovering) return;
-        self.threshold = @max(@as(u64, self.mtu), self.window / 2);
+        self.reduceThreshold();
         self.window = self.threshold;
         self.recovery_until = newest_sent;
         self.recovering = true;
     }
     pub fn timeout(self: *Controller, newest_sent: u32) void {
         if (self.recovering) return;
-        self.threshold = @max(@as(u64, self.mtu), self.window / 2);
+        self.reduceThreshold();
         self.window = self.mtu;
         self.recovery_until = newest_sent;
         self.recovering = true;
+    }
+    // A window already cut by a timeout understates what the path carried.
+    fn reduceThreshold(self: *Controller) void {
+        self.threshold = @max(@as(u64, 2) * self.mtu, @max(self.window, self.in_flight) / 2);
     }
 };
 
@@ -66,4 +71,30 @@ test "slow start grows per acknowledged datagram" {
     var c = try Controller.init(1200);
     c.acknowledged(0, 4 * 1200, 4);
     try std.testing.expectEqual(@as(u64, 12_000 + 4 * 1200), c.window);
+}
+
+test "congestion avoidance grows by one MTU per window however ACKs are grouped" {
+    var single = try Controller.init(1200);
+    single.lost(0);
+    single.recovering = false;
+    var grouped = single;
+    const start = single.window;
+    for (0..start / 1200) |_| single.acknowledged(1, 1200, 1);
+    grouped.acknowledged(1, @intCast(start), @intCast(start / 1200));
+    try std.testing.expect(single.window > start + 900 and single.window <= start + 1200);
+    try std.testing.expectEqual(start + 1200, grouped.window);
+}
+
+test "repeated timeouts keep a threshold based on what was in flight" {
+    var c = try Controller.init(1200);
+    try c.sent(12_000);
+    c.timeout(10);
+    try std.testing.expectEqual(@as(u64, 1200), c.window);
+    c.recovering = false;
+    c.timeout(20);
+    try std.testing.expectEqual(@as(u64, 6000), c.threshold);
+    c.cancel(12_000);
+    c.recovering = false;
+    c.timeout(30);
+    try std.testing.expectEqual(@as(u64, 2400), c.threshold);
 }

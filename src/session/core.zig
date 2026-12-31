@@ -253,6 +253,7 @@ pub const Core = struct {
     retransmitted_datagrams: u64 = 0,
     ack_records_received: u64 = 0,
     nack_records_received: u64 = 0,
+    nack_budget_second: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, mtu: u16, config: Config) !Core {
         return initWithOverhead(allocator, mtu, config, 28);
@@ -649,6 +650,7 @@ pub const Core = struct {
                     try self.receiver_state.processWithScratch(wire, now_ms, scratch, context, deliver)
                 else
                     try self.receiver_state.process(wire, now_ms, context, deliver);
+                self.recovery_state.probe(now_ms, self.rtt_state.rto());
                 break :blk .{ .incoming = .{ .data = receipt }, .work_units = receipt.workUnits() };
             },
             .ack => |decoded| blk: {
@@ -657,17 +659,28 @@ pub const Core = struct {
                 self.acknowledged_datagrams +|= result.packets;
                 if (result.packets != 0) self.congestion_state.acknowledged(decoded.records[decoded.records.len - 1].last, result.bytes, result.packets);
                 if (result.rtt_sample_ms) |sample| self.rtt_state.observe(sample);
+                if (result.packets != 0) self.recovery_state.resetBackoff(now_ms, self.rtt_state.rto());
                 break :blk .{ .incoming = .{ .acknowledged = result }, .work_units = 1 + decoded.acknowledged_count };
             },
             .nack => |decoded| blk: {
+                self.refillNackBudget(now_ms);
                 const marked = try self.recovery_state.markNack(decoded.records, now_ms, self.config.protocol.maximum_acknowledged_datagrams);
                 self.nack_records_received += decoded.records.len;
                 self.lost_datagrams +|= marked;
+                self.recovery_state.nack_budget -= marked;
                 if (marked != 0) self.congestion_state.lost(self.newest_sent);
                 break :blk .{ .incoming = .{ .nack_marked = marked }, .work_units = 1 + decoded.acknowledged_count };
             },
         };
     }
+    // Otherwise a peer could NACK the same data forever and have every copy resent.
+    fn refillNackBudget(self: *Core, now_ms: u64) void {
+        const second = now_ms / 1000 + 1;
+        if (second == self.nack_budget_second) return;
+        self.nack_budget_second = second;
+        self.recovery_state.nack_budget = self.config.session.maximum_nack_retransmissions_per_second;
+    }
+
     pub fn nextRetransmissionDeadline(self: Core) ?u64 {
         return self.recovery_state.nextDeadline();
     }

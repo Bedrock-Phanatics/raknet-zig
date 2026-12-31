@@ -57,6 +57,9 @@ pub const Recovery = struct {
     active_head: u32 = none,
     free_heads: [class_count]u32 = @splat(none),
     receipt_ids: []u64 = &.{},
+    backed_off: bool = false,
+    last_timeout_ms: u64 = 0,
+    nack_budget: usize = std.math.maxInt(usize),
 
     pub fn init(allocator: std.mem.Allocator, maximum_entries: usize, maximum_bytes: usize, maximum_transmissions: u8, mtu: usize) !Recovery {
         const slab_bytes = std.math.mul(usize, maximum_entries, mtu) catch std.math.maxInt(usize);
@@ -97,6 +100,7 @@ pub const Recovery = struct {
 
     pub fn clear(self: *Recovery) void {
         while (self.active_head != none) self.removeSlot(self.active_head);
+        self.backed_off = false;
         for (self.slots) |*slot| slot.* = .{};
     }
 
@@ -179,11 +183,12 @@ pub const Recovery = struct {
         if (range_count <= self.count_value) {
             var iterator = ack.SequenceIterator.init(ranges, maximum_work);
             while (try iterator.next()) |sequence| {
+                if (marked >= self.nack_budget) break;
                 if (self.find(sequence)) |slot| marked += @intFromBool(self.nackSlot(slot, now_ms));
             }
         } else {
             var current = self.active_head;
-            while (current != none) : (current = self.slots[current].active_next) {
+            while (current != none and marked < self.nack_budget) : (current = self.slots[current].active_next) {
                 const slot = &self.slots[current];
                 if (contains(ranges, slot.sequence)) marked += @intFromBool(self.nackSlot(slot, now_ms));
             }
@@ -214,7 +219,11 @@ pub const Recovery = struct {
             const timed_out = !slot.nacked;
             slot.transmissions +|= 1;
             slot.nacked = false;
-            if (timed_out) slot.timeouts +|= 1;
+            if (timed_out) {
+                slot.timeouts +|= 1;
+                self.backed_off = true;
+                self.last_timeout_ms = now_ms;
+            }
             const backoff = @as(u64, rto_ms) << @intCast(@min(slot.timeouts, 6));
             slot.deadline_ms = time.deadline(now_ms, @max(rto_ms, @min(backoff, self.maximum_delay_ms)));
             const moved = if (next_sequence) |next| self.resequence(self.heap[0], next) else slot;
@@ -283,6 +292,31 @@ pub const Recovery = struct {
     pub fn expedite(self: *Recovery, raw_first: u32, free: usize, now_ms: u64) bool {
         const slot = &self.slots[uint24.add(raw_first, @intCast(free)) % self.slots.len];
         return slot.occupied and slot.transmissions == 1 and self.nackSlot(slot, now_ms);
+    }
+
+    /// New ACKs prove the path works again, so waits grown by earlier timeouts no longer apply.
+    pub fn resetBackoff(self: *Recovery, now_ms: u64, rto_ms: u32) void {
+        if (!self.backed_off) return;
+        self.backed_off = false;
+        const limit = time.deadline(now_ms, rto_ms);
+        var current = self.active_head;
+        while (current != none) : (current = self.slots[current].active_next) {
+            const slot = &self.slots[current];
+            if (slot.timeouts == 0) continue;
+            slot.timeouts = 0;
+            if (slot.deadline_ms <= limit) continue;
+            slot.deadline_ms = limit;
+            self.siftUp(slot.heap_index);
+        }
+    }
+
+    /// A peer that is still sending may only have lost its ACKs.
+    /// Resend one datagram per RTO instead of staying silent for the whole backoff.
+    pub fn probe(self: *Recovery, now_ms: u64, rto_ms: u32) void {
+        if (!self.backed_off or self.heap_len == 0) return;
+        const due = time.deadline(self.last_timeout_ms, rto_ms);
+        const slot = &self.slots[self.heap[0]];
+        if (slot.deadline_ms > @max(due, now_ms)) slot.deadline_ms = @max(due, now_ms);
     }
 
     pub fn nextDeadline(self: Recovery) ?u64 {
@@ -822,4 +856,59 @@ test "untrack repairs deadlines and active teardown releases storage" {
     try std.testing.expectEqual(@as(?u64, 20), recovery.nextDeadline());
     try std.testing.expectEqual(@as(?usize, null), recovery.untrack(1));
     recovery.deinit();
+}
+
+fn backedOffRecovery(count: u32) !Recovery {
+    var value = try Recovery.init(std.testing.allocator, 16, 16 * 64, 8, 64);
+    errdefer value.deinit();
+    for (0..count) |sequence| try value.track(@intCast(sequence), "data", 4, 0, 100);
+    var due: [16]Due = undefined;
+    var next = count;
+    var now: u64 = 100;
+    // Every copy times out, as when all ACKs are lost.
+    for (0..5) |_| {
+        try std.testing.expectEqual(@as(usize, count), value.collectDueResequenced(now, 100, &due, 16, &next).items.len);
+        now = value.nextDeadline().?;
+    }
+    return value;
+}
+
+test "an ACK clears the timeout backoff of everything still waiting" {
+    var value = try backedOffRecovery(4);
+    defer value.deinit();
+    const silent_until = value.nextDeadline().?;
+    try std.testing.expect(silent_until >= 6200);
+    const acked = value.slots[value.heap[0]].sequence;
+    try std.testing.expectEqual(@as(usize, 1), (try value.acknowledge(&.{.{ .first = acked, .last = acked }}, 3200, 16)).packets);
+    value.resetBackoff(3200, 100);
+    try std.testing.expectEqual(@as(?u64, 3300), value.nextDeadline());
+    var due: [16]Due = undefined;
+    try std.testing.expectEqual(@as(usize, 3), value.collectDue(3300, 100, &due, 16).items.len);
+    try std.testing.expectEqual(@as(?u64, 3500), value.nextDeadline());
+}
+
+test "a peer that keeps sending gets one probe per timeout instead of silence" {
+    var value = try backedOffRecovery(4);
+    defer value.deinit();
+    var due: [16]Due = undefined;
+    const start = value.last_timeout_ms;
+    value.probe(start + 1, 100);
+    try std.testing.expectEqual(@as(usize, 0), value.collectDue(start + 99, 100, &due, 16).items.len);
+    try std.testing.expectEqual(@as(usize, 1), value.collectDue(start + 100, 100, &due, 16).items.len);
+    for (101..200) |offset| value.probe(start + offset, 100);
+    try std.testing.expectEqual(@as(usize, 0), value.collectDue(start + 199, 100, &due, 16).items.len);
+    try std.testing.expectEqual(@as(usize, 1), value.collectDue(start + 200, 100, &due, 16).items.len);
+}
+
+test "NACK budgets leave excess packets to their timers" {
+    var value = try Recovery.init(std.testing.allocator, 16, 16 * 64, 8, 64);
+    defer value.deinit();
+    for (0..8) |sequence| try value.track(@intCast(sequence), "data", 4, 0, 100);
+    value.nack_budget = 3;
+    try std.testing.expectEqual(@as(usize, 3), try value.markNack(&.{.{ .first = 0, .last = 7 }}, 10, 16));
+    value.nack_budget = 2;
+    try std.testing.expectEqual(@as(usize, 2), try value.markNack(&.{.{ .first = 0, .last = 15 }}, 10, 16));
+    var due: [16]Due = undefined;
+    try std.testing.expectEqual(@as(usize, 5), value.collectDue(10, 100, &due, 16).items.len);
+    try std.testing.expectEqual(@as(usize, 3), value.collectDue(100, 100, &due, 16).items.len);
 }
