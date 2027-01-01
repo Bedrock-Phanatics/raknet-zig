@@ -345,6 +345,7 @@ fn simulate(impairment: Impairment) !void {
             },
             .to_sender => _ = sender.processIncomingWithScratch(packet.bytes[0..packet.len], tick, &frames, &unused, Discard.payload) catch {},
         };
+        _ = try receiver.receiver_state.drainPending(frames.len, &stream, Stream.deliver);
         if (ack_deadline) |deadline| if (tick >= deadline) {
             const canonical = raknet.advanced.session.receipt_batch.canonicalizeValues(pending_acks[0..pending_count], &records);
             var offset: usize = 0;
@@ -383,9 +384,13 @@ test "reliable ordered streams survive seeded impairment scenarios" {
         .{ .name = "outages", .seed = 11, .burst_percent = 1, .burst_length = 300, .loss_percent = 2 },
         .{ .name = "fragments", .seed = 10, .maximum_size = 4000, .loss_percent = 5, .duplicate_percent = 5, .jitter = 10, .messages = 150 },
     };
-    for (scenarios) |scenario| simulate(scenario) catch |err| {
-        std.debug.print("scenario {s} failed: {s}\n", .{ scenario.name, @errorName(err) });
-        return err;
+    for (scenarios) |base| for (0..8) |variant| {
+        var scenario = base;
+        scenario.seed += 100 * variant;
+        simulate(scenario) catch |err| {
+            std.debug.print("scenario {s} with seed {d} failed: {s}\n", .{ scenario.name, scenario.seed, @errorName(err) });
+            return err;
+        };
     };
 }
 

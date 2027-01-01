@@ -236,6 +236,8 @@ pub fn classifyTransitionError(transition: SessionTransition, err: anyerror) Inc
         },
     };
 }
+const minimum_resend_round = 8;
+
 pub const Core = struct {
     allocator: std.mem.Allocator,
     config: Config,
@@ -259,6 +261,8 @@ pub const Core = struct {
     receive_paused: bool = false,
     // What a pause has dropped so far, count unused until it ends
     paused_range: ?receive_window.Gap = null,
+    // When the next round of retransmissions may go out, unless an answer comes first
+    next_round_ms: u64 = 0,
     acknowledged_datagrams: u64 = 0,
     lost_datagrams: u64 = 0,
     retransmitted_datagrams: u64 = 0,
@@ -339,6 +343,8 @@ pub const Core = struct {
         self.receive_paused = false;
         const range = self.paused_range orelse return null;
         self.paused_range = null;
+        // The sender kept counting, and after a long pause it can be further ahead than the window accepts
+        self.receiver_state.datagrams.skipTo(range.last);
         const count = @min(uint24.distance(range.first, range.last) + 1, @as(u32, @intCast(self.config.protocol.maximum_acknowledged_datagrams)), 1024);
         return .{ .first = uint24.sub(range.last, count - 1), .last = range.last, .count = count };
     }
@@ -414,25 +420,6 @@ pub const Core = struct {
         emit: SendFn,
     ) !transmitter.Sent {
         if (self.terminal_send_failure) return error.ConnectionClosed;
-        const Bridge = struct {
-            core: *Core,
-            user_context: *anyopaque,
-            user_emit: SendFn,
-            now_ms: u64,
-            fn forward(raw: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) transmitter.EmitError!void {
-                const bridge: *@This() = @ptrCast(@alignCast(raw));
-                const previous_newest = bridge.core.newest_sent;
-                const reliable = reliable_messages != 0;
-                if (reliable) {
-                    try bridge.core.trackSent(sequence, wire, wire.len, bridge.now_ms);
-                    bridge.core.recovery_state.setMessages(sequence, bridge.core.transmitter_state.reliable_index, @intCast(reliable_messages));
-                }
-                bridge.user_emit(bridge.user_context, wire) catch |err| {
-                    if (reliable) bridge.core.rollbackSent(sequence, previous_newest);
-                    return err;
-                };
-            }
-        };
         var bridge: Bridge = .{ .core = self, .user_context = context, .user_emit = emit, .now_ms = now_ms };
         const datagrams = if (packetization.reliability.hasReliableIndex())
             self.sendRoom(@min(maximum_datagrams, packetization.fragment_count - packetization.next_fragment), now_ms)
@@ -445,26 +432,28 @@ pub const Core = struct {
         };
     }
 
-    fn packQueued(self: *Core, lane: outbound_queue.Lane, scratch: []u8, now_ms: u64, context: *anyopaque, emit: SendFn) !transmitter.PackResult {
-        const Bridge = struct {
-            core: *Core,
-            user_context: *anyopaque,
-            user_emit: SendFn,
-            now_ms: u64,
-            fn forward(raw: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) transmitter.EmitError!void {
-                const bridge: *@This() = @ptrCast(@alignCast(raw));
-                const previous_newest = bridge.core.newest_sent;
-                const reliable = reliable_messages != 0;
-                if (reliable) {
-                    try bridge.core.trackSent(sequence, wire, wire.len, bridge.now_ms);
-                    bridge.core.recovery_state.setMessages(sequence, bridge.core.transmitter_state.reliable_index, @intCast(reliable_messages));
-                }
-                bridge.user_emit(bridge.user_context, wire) catch |err| {
-                    if (reliable) bridge.core.rollbackSent(sequence, previous_newest);
-                    return err;
-                };
+    /// Tracks each reliable datagram before it goes out.
+    const Bridge = struct {
+        core: *Core,
+        user_context: *anyopaque,
+        user_emit: SendFn,
+        now_ms: u64,
+        fn forward(raw: *anyopaque, sequence: u32, reliable_messages: u16, wire: []const u8) transmitter.EmitError!void {
+            const bridge: *@This() = @ptrCast(@alignCast(raw));
+            const previous_newest = bridge.core.newest_sent;
+            const reliable = reliable_messages != 0;
+            if (reliable) {
+                try bridge.core.trackSent(sequence, wire, wire.len, bridge.now_ms);
+                bridge.core.recovery_state.setMessages(sequence, bridge.core.transmitter_state.reliable_index, @intCast(reliable_messages));
             }
-        };
+            bridge.user_emit(bridge.user_context, wire) catch |err| {
+                if (reliable) bridge.core.rollbackSent(sequence, previous_newest);
+                return err;
+            };
+        }
+    };
+
+    fn packQueued(self: *Core, lane: outbound_queue.Lane, scratch: []u8, now_ms: u64, context: *anyopaque, emit: SendFn) !transmitter.PackResult {
         var bridge: Bridge = .{ .core = self, .user_context = context, .user_emit = emit, .now_ms = now_ms };
         if (self.sendRoom(1, now_ms) == 0) return .{};
         const available = std.math.cast(usize, self.congestion_state.available()) orelse std.math.maxInt(usize);
@@ -723,7 +712,10 @@ pub const Core = struct {
                 self.acknowledged_datagrams +|= result.packets;
                 if (result.packets != 0) self.congestion_state.acknowledged(decoded.records[decoded.records.len - 1].last, result.bytes, result.packets);
                 if (result.rtt_sample_ms) |sample| self.rtt_state.observe(sample);
-                if (result.packets != 0) self.recovery_state.resetBackoff(now_ms, self.rtt_state.rto());
+                if (result.packets != 0) {
+                    self.recovery_state.resetBackoff(now_ms, self.rtt_state.rto());
+                    self.next_round_ms = 0;
+                }
                 break :blk .{ .incoming = .{ .acknowledged = result }, .work_units = 1 + decoded.acknowledged_count };
             },
             .nack => |decoded| blk: {
@@ -732,7 +724,10 @@ pub const Core = struct {
                 self.nack_records_received += decoded.records.len;
                 self.lost_datagrams +|= marked;
                 self.recovery_state.nack_budget -= marked;
-                if (marked != 0) self.congestion_state.lost(self.newest_sent);
+                if (marked != 0) {
+                    self.congestion_state.lost(self.newest_sent);
+                    self.next_round_ms = 0;
+                }
                 break :blk .{ .incoming = .{ .nack_marked = marked }, .work_units = 1 + decoded.acknowledged_count };
             },
         };
@@ -746,7 +741,7 @@ pub const Core = struct {
     }
 
     pub fn nextRetransmissionDeadline(self: Core) ?u64 {
-        return self.recovery_state.nextDeadline();
+        return @max(self.recovery_state.nextDeadline() orelse return null, self.next_round_ms);
     }
 
     pub fn nextSplitDeadline(self: Core) ?u64 {
@@ -764,8 +759,14 @@ pub const Core = struct {
         return batch;
     }
 
+    /// A whole window often times out together. If resending it at once brought no answer either, the burst itself may
+    /// be what the path drops, so from then on it goes out in rounds that each leave time for an acknowledgement.
     pub fn collectRetransmissions(self: *Core, now_ms: u64, output: []recovery.Due, maximum_work: usize) recovery.DueBatch {
-        const batch = self.recovery_state.collectDueResequenced(now_ms, self.rtt_state.rto(), output, maximum_work, &self.transmitter_state.datagram_sequence);
+        if (now_ms < self.next_round_ms) return .{ .items = output[0..0], .exhausted = 0, .inspected = 0 };
+        const in_rounds = self.recovery_state.backed_off;
+        const round: usize = if (in_rounds) @intCast(@max(minimum_resend_round, self.congestion_state.in_flight / (4 * @as(u64, self.congestion_state.mtu)))) else output.len;
+        const batch = self.recovery_state.collectDueResequenced(now_ms, self.rtt_state.rto(), output[0..@min(output.len, round)], maximum_work, &self.transmitter_state.datagram_sequence);
+        if (in_rounds and batch.items.len == round) self.next_round_ms = now_ms +| @max(1, self.rtt_state.smoothed_ms);
         if (batch.items.len != 0) self.newest_sent = uint24.sub(self.transmitter_state.datagram_sequence, 1);
         self.retransmitted_datagrams +|= batch.items.len;
         var timed_out: usize = 0;
@@ -1480,6 +1481,60 @@ test "sequenced messages never hold back ordered ones" {
     }
     for ([_]usize{ 0, 2, 1, 3, 5, 4, 6, 8 }) |index| _ = try other.processIncoming(wire.sent.items[index], 0, &wire, Wire.deliver);
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3, 5, 6, 8 }, wire.messages.items);
+}
+
+test "a sender that got past the datagram window during a pause is still heard" {
+    var config: Config = .{};
+    config.protocol.maximum_datagram_gap = @intCast(config.protocol.receive_window);
+    var core = try Core.init(std.testing.allocator, 576, config);
+    defer core.deinit();
+    var wire: Wire = .{};
+    defer wire.deinit();
+    const last = 2 * config.protocol.maximum_datagram_gap;
+    for ([_]u32{ 0, last, last + 1 }, 0..) |sequence, index| {
+        const payload: [4]u8 = @bitCast(@as(u32, @intCast(index)));
+        var buffer: [64]u8 = undefined;
+        try Wire.emit(&wire, try datagram.encodeData(sequence, &.{.{
+            .reliability = .reliable_ordered,
+            .reliable_index = @intCast(index),
+            .order_index = @intCast(index),
+            .order_channel = 0,
+            .payload = &payload,
+        }}, &buffer));
+    }
+    core.receive_paused = true;
+    for (wire.sent.items[0..2]) |sent| try std.testing.expect(core.dropPaused(sent));
+    try std.testing.expectEqual(last, core.resumeReceive().?.last);
+
+    for ([_]usize{ 2, 0, 1, 0, 2 }) |index| _ = try core.processIncoming(wire.sent.items[index], 0, &wire, Wire.deliver);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, wire.messages.items);
+}
+
+test "a window that keeps timing out is resent in rounds until an answer comes" {
+    var core = try Core.init(std.testing.allocator, 576, .{});
+    defer core.deinit();
+    core.congestion_state.window = 1 << 20;
+    core.rtt_state.observe(80);
+    var wire: Wire = .{};
+    defer wire.deinit();
+    var scratch: [576]u8 = undefined;
+    const payload: [500]u8 = @splat(0);
+    for (0..40) |_| _ = try core.send(&payload, .reliable, 0, &scratch, 0, &wire, Wire.emit);
+
+    var due: [64]recovery.Due = undefined;
+    try std.testing.expectEqual(@as(usize, 40), core.collectRetransmissions(core.nextRetransmissionDeadline().?, &due, due.len).items.len);
+
+    const start = core.nextRetransmissionDeadline().?;
+    const first = core.collectRetransmissions(start, &due, due.len).items;
+    const answered = first[0].sequence;
+    try std.testing.expect(first.len >= 8 and first.len <= 10);
+    try std.testing.expectEqual(@as(usize, 0), core.collectRetransmissions(start, &due, due.len).items.len);
+    try std.testing.expectEqual(start + 80, core.nextRetransmissionDeadline().?);
+    try std.testing.expectEqual(first.len, core.collectRetransmissions(start + 80, &due, due.len).items.len);
+
+    var ack_wire: [32]u8 = undefined;
+    _ = try core.processIncoming(try datagram.encodeControl(.ack, &.{.{ .first = answered, .last = answered }}, &ack_wire), start + 90, &wire, Wire.deliver);
+    try std.testing.expectEqual(40 - 2 * first.len, core.collectRetransmissions(start + 90, &due, due.len).items.len);
 }
 
 test "many small messages wait for a lost one instead of leaving the receive window" {

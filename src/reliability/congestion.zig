@@ -37,15 +37,17 @@ pub const Controller = struct {
     pub fn lost(self: *Controller, newest_sent: u32) void {
         if (self.recovering) return;
         self.reduceThreshold();
-        self.window = self.threshold;
+        // Still small after a timeout, and a loss is no reason to grow it
+        self.window = @min(self.window, self.threshold);
         self.recovery_until = newest_sent;
         self.recovering = true;
     }
     pub fn timeout(self: *Controller, newest_sent: u32) void {
+        // Later rounds of one resent window belong to the same loss
+        self.recovery_until = newest_sent;
         if (self.recovering) return;
         self.reduceThreshold();
         self.window = self.mtu;
-        self.recovery_until = newest_sent;
         self.recovering = true;
     }
     // A window already cut by a timeout understates what the path carried.
@@ -83,6 +85,29 @@ test "congestion avoidance grows by one MTU per window however ACKs are grouped"
     grouped.acknowledged(1, @intCast(start), @intCast(start / 1200));
     try std.testing.expect(single.window > start + 900 and single.window <= start + 1200);
     try std.testing.expectEqual(start + 1200, grouped.window);
+}
+
+test "a loss never grows a window that a timeout cut" {
+    var c = try Controller.init(1200);
+    try c.sent(12_000);
+    c.timeout(10);
+    c.acknowledged(11, 1200, 1);
+    try std.testing.expectEqual(@as(u64, 2400), c.window);
+    c.lost(20);
+    try std.testing.expectEqual(@as(u64, 2400), c.window);
+    try std.testing.expectEqual(@as(u64, 5400), c.threshold);
+}
+
+test "later rounds of a resent window don't cut it again" {
+    var c = try Controller.init(1200);
+    try c.sent(12_000);
+    c.timeout(10);
+    c.timeout(14);
+    c.acknowledged(12, 2400, 2);
+    try std.testing.expectEqual(@as(u64, 3600), c.window);
+    c.timeout(18);
+    try std.testing.expectEqual(@as(u64, 3600), c.window);
+    try std.testing.expectEqual(@as(u64, 6000), c.threshold);
 }
 
 test "repeated timeouts keep a threshold based on what was in flight" {
