@@ -1,9 +1,12 @@
 const std = @import("std");
 
 const uint24 = @import("../util/uint24.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 const empty_ref = std.math.maxInt(u32);
 const class_count = 4;
+/// Storage kept once nothing is buffered. More than this is returned to the allocator.
+const idle_retained_bytes = 8 * 1024;
 const class_sizes = [class_count]usize{ 64, 256, 576, 1200 };
 
 const Channel = struct {
@@ -31,15 +34,20 @@ pub const RetainedPayload = struct {
     }
 };
 
+/// Sequence numbers start over after every ordered message, so they only compare within one order index.
 pub const Sequenced = struct {
+    order: u32 = 0,
     latest: u32 = 0,
     initialized: bool = false,
 
-    pub fn accept(self: *Sequenced, raw_index: u32) bool {
+    pub fn accept(self: *Sequenced, raw_order: u32, raw_index: u32) bool {
+        const order = uint24.normalize(raw_order);
         const index = uint24.normalize(raw_index);
-        if (self.initialized and !uint24.isNewer(index, self.latest)) return false;
-        self.latest = index;
-        self.initialized = true;
+        if (self.initialized) {
+            if (uint24.isOlder(order, self.order)) return false;
+            if (order == self.order and !uint24.isNewer(index, self.latest)) return false;
+        }
+        self.* = .{ .order = order, .latest = index, .initialized = true };
         return true;
     }
 };
@@ -112,7 +120,7 @@ pub const Store = struct {
         const state = self.channels[channel];
         if (state.ring.len == 0) return null;
         const index = uint24.normalize(raw_index);
-        const packet_ref = state.ring[index % self.maximum_window];
+        const packet_ref = state.ring[index % state.ring.len];
         if (packet_ref == empty_ref) return null;
         const packet = self.packets[packet_ref];
         if (packet.channel != channel or packet.index != index) return null;
@@ -135,14 +143,10 @@ pub const Store = struct {
         if (self.packet_count == self.maximum_entries) return error.OrderQueueFull;
         if (payload.len > self.maximum_bytes -| self.total_bytes) return error.OrderBytesExceeded;
 
-        if (self.channels[channel].ring.len == 0) {
-            const ring = try self.allocator.alloc(u32, self.maximum_window);
-            @memset(ring, empty_ref);
-            self.channels[channel].ring = ring;
-        }
+        try self.reserveRing(&self.channels[channel], forward);
         const packet_ref = try self.acquirePacket(payload.len);
         errdefer self.releasePacket(packet_ref);
-        const ring_slot = index % self.maximum_window;
+        const ring_slot = index % self.channels[channel].ring.len;
         const previous_ref = self.channels[channel].ring[ring_slot];
         if (previous_ref != empty_ref) {
             const previous = self.packets[previous_ref];
@@ -165,7 +169,7 @@ pub const Store = struct {
         const state = &self.channels[channel];
         if (state.ring.len == 0) return null;
         const index = state.expected;
-        const ring_slot = index % self.maximum_window;
+        const ring_slot = index % state.ring.len;
         const packet_ref = state.ring[ring_slot];
         if (packet_ref == empty_ref) return null;
         const packet = &self.packets[packet_ref];
@@ -179,6 +183,35 @@ pub const Store = struct {
         return .{ .owner = self, .packet_ref = packet_ref, .bytes = data };
     }
 
+    // Slots cover [expected, expected + ring.len), so the ring only grows with the size of the gap.
+    fn reserveRing(self: *Store, channel: *Channel, forward: u32) !void {
+        if (forward < channel.ring.len) return;
+        const len = @min(self.maximum_window, @max(64, std.math.ceilPowerOfTwoAssert(usize, @as(usize, forward) + 1)));
+        const ring = try self.allocator.alloc(u32, len);
+        @memset(ring, empty_ref);
+        for (channel.ring) |packet_ref| {
+            if (packet_ref != empty_ref) ring[self.packets[packet_ref].index % len] = packet_ref;
+        }
+        self.allocator.free(channel.ring);
+        channel.ring = ring;
+    }
+
+    fn releaseIdle(self: *Store) void {
+        if (self.packet_count != 0 or self.retained_bytes + self.packets.len * @sizeOf(Packet) <= idle_retained_bytes) return;
+        // A popped payload may still be borrowed.
+        for (self.packets) |packet| if (packet.data_len != 0) return;
+        for (self.packets) |packet| if (packet.storage.len != 0) self.allocator.free(packet.storage);
+        self.allocator.free(self.packets);
+        self.packets = &.{};
+        self.free_head = empty_ref;
+        self.class_heads = @splat(empty_ref);
+        self.retained_bytes = 0;
+        for (self.channels) |*channel| {
+            self.allocator.free(channel.ring);
+            channel.ring = &.{};
+        }
+    }
+
     fn acquirePacket(self: *Store, len: usize) !u32 {
         const class = classIndex(len);
         var packet_ref: u32 = undefined;
@@ -188,7 +221,7 @@ pub const Store = struct {
                 self.class_heads[class_index] = self.packets[packet_ref].next;
                 return packet_ref;
             }
-            packet_ref = try self.takeUnused() orelse return error.OrderQueueFull;
+            packet_ref = try self.takeUnused() orelse self.reclaim() orelse return error.OrderQueueFull;
             const storage = self.allocator.alloc(u8, class_sizes[class_index]) catch |err| {
                 self.returnUnused(packet_ref);
                 return err;
@@ -198,7 +231,7 @@ pub const Store = struct {
             self.retained_bytes += storage.len;
             return packet_ref;
         }
-        packet_ref = try self.takeUnused() orelse return error.OrderQueueFull;
+        packet_ref = try self.takeUnused() orelse self.reclaim() orelse return error.OrderQueueFull;
         const storage = self.allocator.alloc(u8, len) catch |err| {
             self.returnUnused(packet_ref);
             return err;
@@ -213,6 +246,7 @@ pub const Store = struct {
         const packet = &self.packets[packet_ref];
         packet.occupied = false;
         packet.data_len = 0;
+        defer self.releaseIdle();
         if (packet.class_index < class_count) {
             packet.next = self.class_heads[packet.class_index];
             self.class_heads[packet.class_index] = packet_ref;
@@ -232,6 +266,21 @@ pub const Store = struct {
         const packet_ref = self.free_head;
         self.free_head = self.packets[packet_ref].next;
         return packet_ref;
+    }
+
+    // Free entries may all hold storage of other sizes.
+    fn reclaim(self: *Store) ?u32 {
+        for (&self.class_heads) |*head| {
+            const packet_ref = head.*;
+            if (packet_ref == empty_ref) continue;
+            const packet = &self.packets[packet_ref];
+            head.* = packet.next;
+            self.retained_bytes -= packet.storage.len;
+            self.allocator.free(packet.storage);
+            packet.* = .{};
+            return packet_ref;
+        }
+        return null;
     }
 
     fn grow(self: *Store) !void {
@@ -256,10 +305,28 @@ fn classIndex(len: usize) ?usize {
 
 test "sequenced packets use modular ordering" {
     var sequence: Sequenced = .{};
-    try std.testing.expect(sequence.accept(0xffffff));
-    try std.testing.expect(sequence.accept(0));
-    try std.testing.expect(!sequence.accept(0xffffff));
-    try std.testing.expect(!sequence.accept(0));
+    try std.testing.expect(sequence.accept(0, 0xffffff));
+    try std.testing.expect(sequence.accept(0, 0));
+    try std.testing.expect(!sequence.accept(0, 0xffffff));
+    try std.testing.expect(!sequence.accept(0, 0));
+    try std.testing.expect(sequence.accept(1, 0));
+    try std.testing.expect(!sequence.accept(0, 5));
+}
+
+test "entries move between payload sizes instead of reporting a full queue" {
+    var store = try Store.init(std.testing.allocator, 1, 2, 4096, 64);
+    defer store.deinit();
+    try std.testing.expect(try store.push(0, 1, "a"));
+    try std.testing.expect(try store.push(0, 2, "b"));
+    try store.advanceBorrowed(0, 0);
+    (try store.pop(0)).?.deinit();
+    const large: [300]u8 = @splat('c');
+    try std.testing.expect(try store.push(0, 3, &large));
+    (try store.pop(0)).?.deinit();
+    const huge: [2000]u8 = @splat('d');
+    try std.testing.expect(try store.push(0, 4, &huge));
+    try std.testing.expectEqualStrings(&large, store.peek(0, 3).?);
+    try std.testing.expectEqualStrings(&huge, store.peek(0, 4).?);
 }
 
 test "packet metadata grows on demand up to the limit" {
@@ -319,5 +386,5 @@ fn checkOrderedAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "ordered retention handles every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkOrderedAllocationFailures, .{});
+    try allocation_failures.check(checkOrderedAllocationFailures);
 }

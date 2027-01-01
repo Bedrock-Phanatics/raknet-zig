@@ -31,7 +31,7 @@ fn exerciseHandshakes(input: []const u8) void {
     const jar: raknet.advanced.security.cookie.Jar = .{ .current_key = @splat(1), .previous_key = @splat(2) };
     var handler = raknet.advanced.session.offline_handshake.Handler.init(7, 11, 576, 1492, "MCPE;fuzz", jar, &limiter) catch return;
     var output: [1500]u8 = undefined;
-    _ = handler.handle(input, "127.0.0.1:19132", 1, 0, 0, &output);
+    _ = handler.handle(input, .{ .ipv4 = .{ .octets = .{ 127, 0, 0, 1 }, .port = 19132 } }, "127.0.0.1:19132", 1, 0, 0, &output);
 
     const address: raknet.advanced.protocol.offline.Address = .{ .ipv4 = .{ .octets = .{ 127, 0, 0, 1 }, .port = 19132 } };
     var negotiator: raknet.advanced.session.client_handshake.Negotiator = .init(.{

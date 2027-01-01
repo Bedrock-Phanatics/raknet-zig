@@ -23,10 +23,11 @@ pub fn build(b: *std.Build) void {
     test_root.addOptions("build_options", options);
     const tests = b.addTest(.{ .root_module = test_root });
     const run_tests = b.addRunArtifact(tests);
-    b.step("test", "Run unit, adversarial, and deterministic fuzz tests").dependOn(&run_tests.step);
+    const test_step = b.step("test", "Run unit, adversarial, and deterministic fuzz tests");
+    test_step.dependOn(&run_tests.step);
     const library_tests = b.addTest(.{ .root_module = module(b, "src/root.zig", target, optimize) });
-    run_tests.step.dependOn(&b.addRunArtifact(library_tests).step);
-    b.default_step.dependOn(&run_tests.step);
+    test_step.dependOn(&b.addRunArtifact(library_tests).step);
+    b.default_step.dependOn(test_step);
 
     const bench_root = module(b, "tests/bench/main.zig", target, .ReleaseFast);
     bench_root.addImport("raknet", module(b, "src/root.zig", target, .ReleaseFast));

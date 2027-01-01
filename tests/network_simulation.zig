@@ -10,6 +10,7 @@ const Direction = enum { to_receiver, to_sender };
 const Packet = struct {
     direction: Direction,
     due: u64,
+    order: u64 = 0,
     len: usize,
     bytes: [576]u8,
 };
@@ -149,12 +150,18 @@ const Impairment = struct {
     wrap: bool = false,
     messages: usize = 300,
     maximum_size: usize = 1500,
+    /// Nothing reaches the sender before this time, as when its receive buffer overflows.
+    reverse_outage: u64 = 0,
+    /// How often the receiver sends traffic of its own.
+    chatter_interval: ?u64 = null,
+    limit: u64 = 120_000,
 };
 
 const Link = struct {
     const capacity = 4096;
     packets: [capacity]Packet = undefined,
     count: usize = 0,
+    pushed: u64 = 0,
     now: u64 = 0,
     random: std.Random,
     impairment: Impairment,
@@ -163,6 +170,10 @@ const Link = struct {
     duplicated: usize = 0,
 
     fn send(self: *Link, direction: Direction, wire: []const u8) error{TransportFailure}!void {
+        if (direction == .to_sender and self.now < self.impairment.reverse_outage) {
+            self.dropped += 1;
+            return;
+        }
         const loss = if (direction == .to_receiver) self.impairment.loss_percent else self.impairment.reverse_loss_percent;
         if (self.now < self.burst_until) {
             self.dropped += 1;
@@ -188,21 +199,28 @@ const Link = struct {
         if (self.count == capacity or wire.len > 576) return error.TransportFailure;
         const jitter = if (self.impairment.jitter == 0) 0 else self.random.uintAtMost(u64, self.impairment.jitter);
         const packet = &self.packets[self.count];
-        packet.* = .{ .direction = direction, .due = self.now + self.impairment.delay + jitter, .len = wire.len, .bytes = undefined };
+        packet.* = .{ .direction = direction, .due = self.now + self.impairment.delay + jitter, .order = self.pushed, .len = wire.len, .bytes = undefined };
         @memcpy(packet.bytes[0..wire.len], wire);
         self.count += 1;
+        self.pushed += 1;
     }
 
+    // Packets due together keep their order, so only jitter reorders them.
     fn pop(self: *Link) ?Packet {
-        var index: usize = 0;
-        while (index < self.count) : (index += 1) {
-            if (self.packets[index].due > self.now) continue;
-            const packet = self.packets[index];
-            self.count -= 1;
-            self.packets[index] = self.packets[self.count];
-            return packet;
+        var best: ?usize = null;
+        for (self.packets[0..self.count], 0..) |*packet, index| {
+            if (packet.due > self.now) continue;
+            const current = if (best) |value| &self.packets[value] else {
+                best = index;
+                continue;
+            };
+            if (packet.due < current.due or (packet.due == current.due and packet.order < current.order)) best = index;
         }
-        return null;
+        const index = best orelse return null;
+        const packet = self.packets[index];
+        self.count -= 1;
+        self.packets[index] = self.packets[self.count];
+        return packet;
     }
 };
 
@@ -211,6 +229,10 @@ const LinkEmitter = struct {
     fn toReceiver(raw: *anyopaque, wire: []const u8) error{TransportFailure}!void {
         const self: *LinkEmitter = @ptrCast(@alignCast(raw));
         try self.link.send(.to_receiver, wire);
+    }
+    fn toSender(raw: *anyopaque, wire: []const u8) error{TransportFailure}!void {
+        const self: *LinkEmitter = @ptrCast(@alignCast(raw));
+        try self.link.send(.to_sender, wire);
     }
 };
 
@@ -248,10 +270,11 @@ fn startAtWrap(core: *Core) !void {
     const start: u32 = 0xffff80;
     core.transmitter_state.datagram_sequence = start;
     core.transmitter_state.reliable_index = start;
-    core.transmitter_state.order_indices[0] = start;
+    core.recovery_state.oldest_message = start;
+    core.transmitter_state.channels[0].order = start;
     const window = raknet.advanced.reliability.receive_window.Window;
-    core.receiver_state.datagrams = try window.init(core.receiver_state.datagram_storage, start);
-    core.receiver_state.reliable = try window.init(core.receiver_state.reliable_storage, start);
+    core.receiver_state.datagrams = try window.init(core.receiver_state.datagram_storage, core.config.protocol.receive_window, start);
+    core.receiver_state.reliable = try window.init(core.receiver_state.reliable_storage, core.config.protocol.reliable_window, start);
     core.receiver_state.ordered.channels[0].expected = start;
 }
 
@@ -283,7 +306,7 @@ fn simulate(impairment: Impairment) !void {
     var queued: usize = 0;
 
     var tick: u64 = 0;
-    while (tick < 120_000) : (tick += 1) {
+    while (tick < impairment.limit) : (tick += 1) {
         link.now = tick;
         while (queued < impairment.messages) {
             const size = messageSize(queued, impairment.maximum_size);
@@ -292,6 +315,9 @@ fn simulate(impairment: Impairment) !void {
             queued += 1;
         }
         _ = try sender.flushAllOutbound(&scratch, 64, tick, &emitter, LinkEmitter.toReceiver);
+        if (impairment.chatter_interval) |interval| if (tick % interval == 0) {
+            _ = try receiver.send("tick", .unreliable, 0, &scratch, tick, &emitter, LinkEmitter.toSender);
+        };
         const batch = sender.collectRetransmissions(tick, &due, due.len);
         try std.testing.expectEqual(@as(usize, 0), batch.exhausted);
         for (batch.items) |item| try link.send(.to_receiver, item.data);
@@ -319,6 +345,7 @@ fn simulate(impairment: Impairment) !void {
             },
             .to_sender => _ = sender.processIncomingWithScratch(packet.bytes[0..packet.len], tick, &frames, &unused, Discard.payload) catch {},
         };
+        _ = try receiver.receiver_state.drainPending(frames.len, &stream, Stream.deliver);
         if (ack_deadline) |deadline| if (tick >= deadline) {
             const canonical = raknet.advanced.session.receipt_batch.canonicalizeValues(pending_acks[0..pending_count], &records);
             var offset: usize = 0;
@@ -357,8 +384,27 @@ test "reliable ordered streams survive seeded impairment scenarios" {
         .{ .name = "outages", .seed = 11, .burst_percent = 1, .burst_length = 300, .loss_percent = 2 },
         .{ .name = "fragments", .seed = 10, .maximum_size = 4000, .loss_percent = 5, .duplicate_percent = 5, .jitter = 10, .messages = 150 },
     };
-    for (scenarios) |scenario| simulate(scenario) catch |err| {
-        std.debug.print("scenario {s} failed: {s}\n", .{ scenario.name, @errorName(err) });
+    for (scenarios) |base| for (0..8) |variant| {
+        var scenario = base;
+        scenario.seed += 100 * variant;
+        simulate(scenario) catch |err| {
+            std.debug.print("scenario {s} with seed {d} failed: {s}\n", .{ scenario.name, scenario.seed, @errorName(err) });
+            return err;
+        };
+    };
+}
+
+test "a backlog drains soon after lost acknowledgements return" {
+    // A sender that kept its backed-off timers and tiny window would need several more seconds.
+    for ([_]u64{ 2_000, 4_000, 8_000, 12_000 }) |outage| for ([_]u64{ 20, 100 }) |ack_delay| simulate(.{
+        .name = "acknowledgement blackout",
+        .seed = outage,
+        .reverse_outage = outage,
+        .chatter_interval = 50,
+        .ack_delay = ack_delay,
+        .limit = outage + 1_000 + 25 * ack_delay,
+    }) catch |err| {
+        std.debug.print("blackout of {d} ms with {d} ms acks failed\n", .{ outage, ack_delay });
         return err;
     };
 }

@@ -8,24 +8,37 @@ pub const Entry = struct {
     order: u64,
 };
 
-// Preallocation keeps these map pointers stable.
+/// Embedded in whatever the deadline belongs to, so finding it needs no lookup. Must not move while scheduled.
+pub const Node = struct {
+    key: Key,
+    slot: u32 = unscheduled,
+
+    const unscheduled = std.math.maxInt(u32);
+
+    pub fn isScheduled(self: Node) bool {
+        return self.slot != unscheduled;
+    }
+};
+
 const HeapEntry = struct {
     deadline_ms: u64,
     order: u64,
-    key_ptr: *Key,
-    index_ptr: *usize,
+    node: *Node,
+    slot: u32,
 
     fn entry(self: HeapEntry) Entry {
-        return .{ .key = self.key_ptr.*, .deadline_ms = self.deadline_ms, .order = self.order };
+        return .{ .key = self.node.key, .deadline_ms = self.deadline_ms, .order = self.order };
     }
 };
 
 pub const Queue = struct {
     allocator: std.mem.Allocator,
+    /// Entries past `len` keep the slots that are free.
     items: []HeapEntry,
+    /// Where each slot is in the heap. Kept together because moving an entry would otherwise touch its session.
+    positions: []u32,
     len: usize = 0,
     next_order: u64 = 0,
-    indices: std.AutoHashMapUnmanaged(Key, usize) = .empty,
     diagnostics: struct {
         upserts: u64 = 0,
         unchanged: u64 = 0,
@@ -34,17 +47,15 @@ pub const Queue = struct {
     } = .{},
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize) !Queue {
-        if (capacity == 0) return error.InvalidCapacity;
+        if (capacity == 0 or capacity >= Node.unscheduled) return error.InvalidCapacity;
         const items = try allocator.alloc(HeapEntry, capacity);
         errdefer allocator.free(items);
-        var indices: std.AutoHashMapUnmanaged(Key, usize) = .empty;
-        errdefer indices.deinit(allocator);
-        try indices.ensureTotalCapacity(allocator, @intCast(capacity));
-        return .{ .allocator = allocator, .items = items, .indices = indices };
+        for (items, 0..) |*item, slot| item.slot = @intCast(slot);
+        return .{ .allocator = allocator, .items = items, .positions = try allocator.alloc(u32, capacity) };
     }
 
     pub fn deinit(self: *Queue) void {
-        self.indices.deinit(self.allocator);
+        self.allocator.free(self.positions);
         self.allocator.free(self.items);
         self.* = undefined;
     }
@@ -53,9 +64,10 @@ pub const Queue = struct {
         return self.len;
     }
 
-    pub fn upsert(self: *Queue, key: Key, deadline_ms: u64) !void {
+    pub fn upsert(self: *Queue, node: *Node, deadline_ms: u64) !void {
         self.diagnostics.upserts += 1;
-        if (self.indices.get(key)) |index| {
+        if (node.isScheduled()) {
+            const index = self.positions[node.slot];
             const previous = self.items[index].deadline_ms;
             self.diagnostics.unchanged += @intFromBool(previous == deadline_ms);
             self.items[index].deadline_ms = deadline_ms;
@@ -69,16 +81,16 @@ pub const Queue = struct {
         if (self.len == self.items.len) return error.DeadlineQueueFull;
         const index = self.len;
         self.len += 1;
-        const inserted = self.indices.getOrPutAssumeCapacity(key);
-        std.debug.assert(!inserted.found_existing);
-        inserted.value_ptr.* = index;
-        self.items[index] = .{ .deadline_ms = deadline_ms, .order = self.takeOrder(), .key_ptr = inserted.key_ptr, .index_ptr = inserted.value_ptr };
+        const slot = self.items[index].slot;
+        node.slot = slot;
+        self.items[index] = .{ .deadline_ms = deadline_ms, .order = self.takeOrder(), .node = node, .slot = slot };
+        self.positions[slot] = @intCast(index);
         self.siftUp(index);
     }
 
-    pub fn remove(self: *Queue, key: Key) bool {
-        const index = self.indices.get(key) orelse return false;
-        self.removeIndex(index);
+    pub fn remove(self: *Queue, node: *Node) bool {
+        if (!node.isScheduled()) return false;
+        self.removeIndex(self.positions[node.slot]);
         return true;
     }
 
@@ -94,12 +106,14 @@ pub const Queue = struct {
     }
 
     fn removeIndex(self: *Queue, index: usize) void {
-        self.indices.removeByPtr(self.items[index].key_ptr);
+        const slot = self.items[index].slot;
+        self.items[index].node.slot = Node.unscheduled;
         self.len -= 1;
         if (index == self.len) return;
 
         self.items[index] = self.items[self.len];
-        self.items[index].index_ptr.* = index;
+        self.positions[self.items[index].slot] = @intCast(index);
+        self.items[self.len].slot = slot;
         if (index != 0 and less(self.items[index], self.items[(index - 1) / 2])) {
             self.siftUp(index);
         } else {
@@ -135,8 +149,8 @@ pub const Queue = struct {
     fn swap(self: *Queue, a: usize, b: usize) void {
         self.diagnostics.swaps += 1;
         std.mem.swap(HeapEntry, &self.items[a], &self.items[b]);
-        self.items[a].index_ptr.* = a;
-        self.items[b].index_ptr.* = b;
+        self.positions[self.items[a].slot] = @intCast(a);
+        self.positions[self.items[b].slot] = @intCast(b);
     }
 
     fn less(a: HeapEntry, b: HeapEntry) bool {
@@ -151,120 +165,75 @@ pub const Queue = struct {
     }
 };
 
+fn testNode(id: u64) Node {
+    var key: Key = @splat(0);
+    std.mem.writeInt(u64, key[0..8], id, .little);
+    return .{ .key = key };
+}
+
 test "indexed deadlines update and remove without stale entries" {
     var queue = try Queue.init(std.testing.allocator, 3);
     defer queue.deinit();
 
-    var first: Key = @splat(0);
-    var second: Key = @splat(0);
-    var third: Key = @splat(0);
-    first[0] = 1;
-    second[0] = 2;
-    third[0] = 3;
+    var first = testNode(1);
+    var second = testNode(2);
+    var third = testNode(3);
 
-    try queue.upsert(first, 100);
-    try queue.upsert(second, 50);
-    try queue.upsert(third, 75);
-    try std.testing.expectEqual(second, queue.peek().?.key);
+    try queue.upsert(&first, 100);
+    try queue.upsert(&second, 50);
+    try queue.upsert(&third, 75);
+    try std.testing.expectEqual(second.key, queue.peek().?.key);
 
-    var fourth: Key = @splat(0);
-    fourth[0] = 4;
-    try std.testing.expectError(error.DeadlineQueueFull, queue.upsert(fourth, 1));
+    var fourth = testNode(4);
+    try std.testing.expectError(error.DeadlineQueueFull, queue.upsert(&fourth, 1));
+    try std.testing.expect(!fourth.isScheduled());
 
-    try queue.upsert(first, 25);
+    try queue.upsert(&first, 25);
     try std.testing.expectEqual(@as(usize, 3), queue.count());
-    try std.testing.expectEqual(first, queue.peek().?.key);
-    try std.testing.expect(queue.remove(first));
-    try std.testing.expect(!queue.remove(first));
+    try std.testing.expectEqual(first.key, queue.peek().?.key);
+    try std.testing.expect(queue.remove(&first));
+    try std.testing.expect(!queue.remove(&first));
 
-    try queue.upsert(second, 200);
-    try std.testing.expectEqual(third, queue.peek().?.key);
-    try queue.upsert(second, 50);
-    try std.testing.expectEqual(second, queue.popDue(60).?.key);
+    try queue.upsert(&second, 200);
+    try std.testing.expectEqual(third.key, queue.peek().?.key);
+    try queue.upsert(&second, 50);
+    try std.testing.expectEqual(second.key, queue.popDue(60).?.key);
     try std.testing.expect(queue.popDue(60) == null);
-    try std.testing.expectEqual(third, queue.popDue(100).?.key);
+    try std.testing.expectEqual(third.key, queue.popDue(100).?.key);
     try std.testing.expectEqual(@as(usize, 0), queue.count());
-}
-
-test "rescheduling never accumulates stale entries" {
-    const capacity = 64;
-    var queue = try Queue.init(std.testing.allocator, capacity);
-    defer queue.deinit();
-
-    var keys: [capacity]Key = @splat(@splat(0));
-    for (&keys, 0..) |*key, index| {
-        key[0] = @intCast(index);
-        try queue.upsert(key.*, index);
-    }
-
-    for (0..100_000) |iteration| {
-        const index = iteration & (capacity - 1);
-        const deadline = (iteration *% 2_654_435_761) % 100_003;
-        try queue.upsert(keys[index], deadline);
-    }
-    try std.testing.expectEqual(@as(usize, capacity), queue.count());
-    try std.testing.expectEqual(@as(u32, capacity), queue.indices.count());
-
-    var seen: [capacity]bool = @splat(false);
-    var previous: u64 = 0;
-    while (queue.popDue(std.math.maxInt(u64))) |entry| {
-        try std.testing.expect(entry.deadline_ms >= previous);
-        previous = entry.deadline_ms;
-        const index = entry.key[0];
-        try std.testing.expect(!seen[index]);
-        seen[index] = true;
-    }
-    try std.testing.expectEqual(@as(usize, 0), queue.count());
-    try std.testing.expectEqual(@as(u32, 0), queue.indices.count());
-    for (seen) |present| try std.testing.expect(present);
 }
 
 test "equal due deadlines rotate after rescheduling" {
     var queue = try Queue.init(std.testing.allocator, 3);
     defer queue.deinit();
 
-    var first: Key = @splat(0);
-    var second: Key = @splat(0);
-    var third: Key = @splat(0);
-    first[0] = 1;
-    second[0] = 2;
-    third[0] = 3;
-    try queue.upsert(first, 10);
-    try queue.upsert(second, 10);
-    try queue.upsert(third, 10);
+    var nodes = [_]Node{ testNode(0), testNode(1), testNode(2) };
+    for (&nodes) |*node| try queue.upsert(node, 10);
 
-    const popped = queue.popDue(10).?;
-    try std.testing.expectEqual(first, popped.key);
-    try queue.upsert(popped.key, popped.deadline_ms);
-    try std.testing.expectEqual(second, queue.popDue(10).?.key);
-    try std.testing.expectEqual(third, queue.popDue(10).?.key);
-    try std.testing.expectEqual(first, queue.popDue(10).?.key);
+    try std.testing.expectEqual(nodes[0].key, queue.popDue(10).?.key);
+    try queue.upsert(&nodes[0], 10);
+    for ([_]usize{ 1, 2, 0 }) |index| try std.testing.expectEqual(nodes[index].key, queue.popDue(10).?.key);
 }
 
-test "heap index pointers survive full capacity churn and table slot reuse" {
-    const capacity = 4096;
+test "nodes always know their place in the heap" {
+    const capacity = 1024;
     var queue = try Queue.init(std.testing.allocator, capacity);
     defer queue.deinit();
-    for (0..capacity) |index| {
-        var key: Key = @splat(0);
-        std.mem.writeInt(u64, key[0..8], index, .little);
-        try queue.upsert(key, index);
+    const nodes = try std.testing.allocator.alloc(Node, capacity);
+    defer std.testing.allocator.free(nodes);
+    for (nodes, 0..) |*node, index| {
+        node.* = testNode(index);
+        try queue.upsert(node, index);
     }
-    for (0..20_000) |iteration| {
-        const popped = queue.popDue(std.math.maxInt(u64)).?;
-        var key: Key = @splat(0);
-        std.mem.writeInt(u64, key[0..8], capacity + iteration, .little);
-        try queue.upsert(key, iteration *% 7919 % 10_007);
-        try std.testing.expect(!queue.remove(popped.key));
-        if (iteration % 256 == 0) for (queue.items[0..queue.len], 0..) |item, index| {
-            try std.testing.expectEqual(index, item.index_ptr.*);
-            try std.testing.expectEqual(index, queue.indices.get(item.key_ptr.*).?);
-        };
+    for (0..100_000) |iteration| {
+        const node = &nodes[iteration *% 7919 % capacity];
+        if (iteration % 5 == 0) _ = queue.remove(node) else try queue.upsert(node, iteration *% 2_654_435_761 % 100_003);
+        if (iteration % 1024 == 0) for (queue.items[0..queue.len], 0..) |item, index| try std.testing.expectEqual(index, queue.positions[item.node.slot]);
     }
     var previous: u64 = 0;
     while (queue.popDue(std.math.maxInt(u64))) |entry| {
         try std.testing.expect(entry.deadline_ms >= previous);
         previous = entry.deadline_ms;
     }
-    try std.testing.expectEqual(@as(u32, 0), queue.indices.count());
+    for (nodes) |node| try std.testing.expect(!node.isScheduled());
 }

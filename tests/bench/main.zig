@@ -75,8 +75,8 @@ pub fn main(init: std.process.Init) !void {
     const frame_encode_ns: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
     start = std.Io.Clock.awake.now(io);
 
-    var slots: [4096]bool = undefined;
-    var window = try receive_window.Window.init(&slots, 0);
+    var slots: [receive_window.Window.wordCount(4096)]usize = undefined;
+    var window = try receive_window.Window.init(&slots, 4096, 0);
     for (0..iterations) |i| {
         const index: u32 = @intCast(i & 0xffffff);
         _ = window.add(index, 256);
@@ -85,24 +85,24 @@ pub fn main(init: std.process.Init) !void {
     const window_ns: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
 
     const scheduler_capacity = 4096;
-    var scheduler = try deadline_queue.Queue.init(std.heap.page_allocator, scheduler_capacity);
+    var scheduler = try deadline_queue.Queue.init(std.heap.smp_allocator, scheduler_capacity);
     defer scheduler.deinit();
-    var scheduler_keys: [scheduler_capacity]deadline_queue.Key = undefined;
+    var scheduler_nodes: [scheduler_capacity]deadline_queue.Node = undefined;
     var linear_deadlines: [scheduler_capacity]u64 = undefined;
     for (0..scheduler_capacity) |index| {
         var key: deadline_queue.Key = @splat(0);
         key[0] = @truncate(index);
         key[1] = @truncate(index >> 8);
-        scheduler_keys[index] = key;
+        scheduler_nodes[index] = .{ .key = key };
         linear_deadlines[index] = index + 1;
-        try scheduler.upsert(key, index + 1);
+        try scheduler.upsert(&scheduler_nodes[index], index + 1);
     }
 
     const scheduler_iterations: usize = 500_000;
     start = std.Io.Clock.awake.now(io);
     for (0..scheduler_iterations) |iteration| {
         const index = iteration & (scheduler_capacity - 1);
-        try scheduler.upsert(scheduler_keys[index], scheduler_capacity + iteration + 1);
+        try scheduler.upsert(&scheduler_nodes[index], scheduler_capacity + iteration + 1);
         checksum +%= scheduler.peek().?.deadline_ms;
     }
     const scheduler_update_ns: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
@@ -395,7 +395,7 @@ fn benchmarkFramePacking(io: std.Io, iterations: usize, pack: bool) !PackingMeas
 fn benchmarkRecoveryStorage(io: std.Io, iterations: usize, policy: recovery.StoragePolicy) !RecoveryMeasurement {
     const capacity = 256;
     const mtu = 1492;
-    var state = try recovery.Recovery.initWithPolicy(std.heap.page_allocator, capacity, capacity * mtu, 8, mtu, policy);
+    var state = try recovery.Recovery.initWithPolicy(std.heap.smp_allocator, capacity, capacity * mtu, 8, mtu, policy);
     defer state.deinit();
     var payloads: [bedrock_payload_sizes.len][700]u8 = undefined;
     for (&payloads, 0..) |*payload, index| {
@@ -423,7 +423,7 @@ fn benchmarkRecoveryStorage(io: std.Io, iterations: usize, policy: recovery.Stor
 
 fn benchmarkOrderedRing(io: std.Io, iterations: usize) !StorageMeasurement {
     const capacity = 256;
-    var store = try ordered_store.Store.init(std.heap.page_allocator, 1, capacity, capacity * 32, 512);
+    var store = try ordered_store.Store.init(std.heap.smp_allocator, 1, capacity, capacity * 32, 512);
     defer store.deinit();
     var checksum: usize = 0;
     var expected: u32 = 0;
@@ -445,21 +445,21 @@ fn benchmarkOrderedRing(io: std.Io, iterations: usize) !StorageMeasurement {
 fn benchmarkOrderedHash(io: std.Io, iterations: usize) !StorageMeasurement {
     const capacity = 256;
     var packets: std.AutoHashMapUnmanaged(u32, []u8) = .empty;
-    defer packets.deinit(std.heap.page_allocator);
-    try packets.ensureTotalCapacity(std.heap.page_allocator, capacity);
+    defer packets.deinit(std.heap.smp_allocator);
+    try packets.ensureTotalCapacity(std.heap.smp_allocator, capacity);
     var checksum: usize = 0;
     var expected: u32 = 0;
     const start = std.Io.Clock.awake.now(io);
     for (0..iterations) |_| {
         for (1..capacity + 1) |offset| {
-            const copy = try std.heap.page_allocator.dupe(u8, "bedrock");
-            try packets.put(std.heap.page_allocator, (expected + @as(u32, @intCast(offset))) & 0xffffff, copy);
+            const copy = try std.heap.smp_allocator.dupe(u8, "bedrock");
+            try packets.put(std.heap.smp_allocator, (expected + @as(u32, @intCast(offset))) & 0xffffff, copy);
         }
         expected = (expected + 1) & 0xffffff;
         for (0..capacity) |_| {
             const removed = packets.fetchRemove(expected).?;
             checksum +%= removed.value[0] + removed.value.len;
-            std.heap.page_allocator.free(removed.value);
+            std.heap.smp_allocator.free(removed.value);
             expected = (expected + 1) & 0xffffff;
         }
     }
@@ -474,21 +474,21 @@ fn benchmarkRetention(io: std.Io, iterations: usize, pooled: bool) !StorageMeasu
     if (pooled) {
         for (&blocks, 0..) |*block, index| {
             const size = retentionClass(bedrock_payload_sizes[index & (bedrock_payload_sizes.len - 1)]);
-            block.* = try std.heap.page_allocator.alloc(u8, size);
+            block.* = try std.heap.smp_allocator.alloc(u8, size);
             retained_bytes += size;
         }
     }
-    defer if (pooled) for (blocks) |block| std.heap.page_allocator.free(block);
+    defer if (pooled) for (blocks) |block| std.heap.smp_allocator.free(block);
     var checksum: usize = 0;
     const start = std.Io.Clock.awake.now(io);
     for (0..iterations) |iteration| {
         for (&blocks, 0..) |*block, index| {
             const size = bedrock_payload_sizes[index & (bedrock_payload_sizes.len - 1)];
-            if (!pooled) block.* = try std.heap.page_allocator.alloc(u8, size);
+            if (!pooled) block.* = try std.heap.smp_allocator.alloc(u8, size);
             block.*[0] = @truncate(iteration +% index);
             checksum +%= block.*[0] + size;
         }
-        if (!pooled) for (blocks) |block| std.heap.page_allocator.free(block);
+        if (!pooled) for (blocks) |block| std.heap.smp_allocator.free(block);
     }
     const nanoseconds: u64 = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
     return .{ .nanoseconds = nanoseconds, .retained_bytes = retained_bytes, .checksum = checksum };
@@ -570,12 +570,12 @@ fn benchmarkReceiveBatch(io: std.Io, batch_size: usize, message_count: usize) !R
     defer receiver_socket.close();
     var sender = try raknet.advanced.net.Socket.bind(io, address, 64);
     defer sender.close();
-    const messages = try std.heap.page_allocator.alloc(std.Io.net.IncomingMessage, batch_size);
-    defer std.heap.page_allocator.free(messages);
-    const storage = try std.heap.page_allocator.alloc(u8, batch_size * 64);
-    defer std.heap.page_allocator.free(storage);
-    const latencies = try std.heap.page_allocator.alloc(u64, message_count);
-    defer std.heap.page_allocator.free(latencies);
+    const messages = try std.heap.smp_allocator.alloc(std.Io.net.IncomingMessage, batch_size);
+    defer std.heap.smp_allocator.free(messages);
+    const storage = try std.heap.smp_allocator.alloc(u8, batch_size * 64);
+    defer std.heap.smp_allocator.free(storage);
+    const latencies = try std.heap.smp_allocator.alloc(u64, message_count);
+    defer std.heap.smp_allocator.free(latencies);
 
     var payload: [8]u8 = undefined;
     var completed: usize = 0;
@@ -625,16 +625,19 @@ fn benchmarkReceiveBatch(io: std.Io, batch_size: usize, message_count: usize) !R
 
 fn benchmarkDueBatch(io: std.Io, capacity: usize, due_per_turn: usize, turns: usize) !DueMeasurement {
     std.debug.assert(due_per_turn > 0 and due_per_turn <= capacity);
-    var queue = try deadline_queue.Queue.init(std.heap.page_allocator, capacity);
+    var queue = try deadline_queue.Queue.init(std.heap.smp_allocator, capacity);
     defer queue.deinit();
-    const popped = try std.heap.page_allocator.alloc(deadline_queue.Entry, due_per_turn);
-    defer std.heap.page_allocator.free(popped);
+    const popped = try std.heap.smp_allocator.alloc(deadline_queue.Entry, due_per_turn);
+    defer std.heap.smp_allocator.free(popped);
+    const nodes = try std.heap.smp_allocator.alloc(deadline_queue.Node, capacity);
+    defer std.heap.smp_allocator.free(nodes);
 
     for (0..capacity) |index| {
         var key: deadline_queue.Key = @splat(0);
         key[0] = @truncate(index);
         key[1] = @truncate(index >> 8);
-        try queue.upsert(key, if (index < due_per_turn) 0 else std.math.maxInt(u64));
+        nodes[index] = .{ .key = key };
+        try queue.upsert(&nodes[index], if (index < due_per_turn) 0 else std.math.maxInt(u64));
     }
 
     var checksum: usize = 0;
@@ -643,7 +646,7 @@ fn benchmarkDueBatch(io: std.Io, capacity: usize, due_per_turn: usize, turns: us
         for (popped) |*entry| entry.* = queue.popDue(0).?;
         for (popped) |entry| {
             checksum +%= entry.key[0];
-            try queue.upsert(entry.key, 0);
+            try queue.upsert(&nodes[@as(usize, entry.key[0]) | @as(usize, entry.key[1]) << 8], 0);
         }
         std.mem.doNotOptimizeAway(queue.peek());
     }

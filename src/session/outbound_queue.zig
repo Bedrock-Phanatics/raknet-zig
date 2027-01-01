@@ -2,8 +2,10 @@ const std = @import("std");
 
 const payload_mod = @import("../payload.zig");
 const frame = @import("../protocol/frame.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 const none = std.math.maxInt(u32);
+const idle_slots = 16;
 
 pub const Lane = enum(u1) { control, application };
 pub const Id = u64;
@@ -145,7 +147,15 @@ pub const Queue = struct {
         slot.occupied = false;
         slot.next = self.free_head;
         self.free_head = index;
+        self.releaseIdle();
         return message;
+    }
+
+    fn releaseIdle(self: *Queue) void {
+        if (self.countAll() != 0 or self.slots.len <= idle_slots) return;
+        self.allocator.free(self.slots);
+        self.slots = &.{};
+        self.free_head = none;
     }
 
     /// Invalidated by any queue mutation.
@@ -179,6 +189,7 @@ pub const Queue = struct {
                 slot.occupied = false;
                 slot.next = self.free_head;
                 self.free_head = index;
+                self.releaseIdle();
                 return message;
             }
             previous = index;
@@ -263,7 +274,7 @@ fn checkAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "queue handles every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkAllocationFailures, .{});
+    try allocation_failures.check(checkAllocationFailures);
 }
 
 fn checkGrowthFailures(allocator: std.mem.Allocator) !void {
@@ -284,7 +295,7 @@ fn checkGrowthFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "lazy queue grows across capacity boundaries and allocation failures" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkGrowthFailures, .{});
+    try allocation_failures.check(checkGrowthFailures);
 }
 
 test "application traffic cannot consume reserved control slots" {

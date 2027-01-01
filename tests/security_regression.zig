@@ -46,8 +46,8 @@ test "hostile ACK and NACK ranges are rejected atomically" {
 }
 
 test "sequence windows reject huge jumps and cross 24-bit wrap" {
-    var storage: [8]bool = undefined;
-    var window = try raknet.advanced.reliability.receive_window.Window.init(&storage, 0xfffffc);
+    var storage: [1]usize = undefined;
+    var window = try raknet.advanced.reliability.receive_window.Window.init(&storage, 8, 0xfffffc);
     try std.testing.expect(window.add(0xfffffc, 8) == .accepted);
     try std.testing.expect(window.add(0xffffff, 8) == .accepted);
     try std.testing.expect(window.add(0, 8) == .accepted);

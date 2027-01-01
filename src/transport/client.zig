@@ -43,6 +43,7 @@ pub const Client = struct {
     receive_storage: []u8,
     frame_scratch: []frame.Frame,
     receipts: receipt_batch.Batch,
+    receipt_workspace: receipt_batch.Workspace,
     client_guid: u64,
     server_guid: u64,
     mtu: u16,
@@ -168,7 +169,9 @@ pub const Client = struct {
         const overhead = net_address.ipUdpOverhead(server);
         var core = try core_mod.Core.initWithOverhead(allocator, reply2.mtu, options.config, overhead);
         errdefer if (transferred) self.core.deinit() else core.deinit();
-        var receipts = try receipt_batch.Batch.init(allocator, options.config.batching.maximum_ack_records, reply2.mtu - overhead, options.config.protocol.maximum_acknowledged_datagrams);
+        var workspace = try receipt_batch.Workspace.init(allocator, options.config.batching.maximum_ack_records, reply2.mtu - overhead);
+        errdefer if (transferred) self.receipt_workspace.deinit() else workspace.deinit();
+        var receipts = try receipt_batch.Batch.init(allocator, &workspace, options.config.batching.maximum_ack_records, reply2.mtu - overhead, options.config.protocol.maximum_acknowledged_datagrams);
         errdefer if (transferred) self.receipts.deinit() else receipts.deinit();
         self.* = .{
             .allocator = allocator,
@@ -182,13 +185,16 @@ pub const Client = struct {
             .receive_storage = receive_storage,
             .frame_scratch = frame_scratch,
             .receipts = receipts,
+            .receipt_workspace = workspace,
             .client_guid = guid,
             .server_guid = reply2.server_guid,
             .mtu = reply2.mtu,
             .last_seen_ms = time.nowMilliseconds(io),
             .keepalive_interval_ms = keepaliveInterval(options),
         };
+        self.receipts.workspace = &self.receipt_workspace;
         transferred = true;
+        errdefer self.abort();
         try self.finishConnectedHandshake(&negotiator, deadline, options.handshake_retry_ms, options.config.batching.maximum_packets_per_iteration);
         self.last_seen_ms = time.nowMilliseconds(io);
         return self;
@@ -228,12 +234,20 @@ pub const Client = struct {
             .flush => _ = try self.flushQueuedAt(now_ms),
             .done => {
                 self.flushReceipts() catch {};
-                self.abort();
+                self.finish();
             },
+            .timed_out => self.abort(),
         }
     }
-    // Keep the socket alive for pending readiness waits.
+    // Best effort: without it the server only notices once its own timeout runs out
     fn abort(self: *Client) void {
+        if (!self.closed) if (self.core.farewell(self.scratch)) |wire| {
+            self.socket.sendLossy(self.server, wire) catch {};
+        } else |_| {};
+        self.finish();
+    }
+    // Keep the socket alive for pending readiness waits.
+    fn finish(self: *Client) void {
         self.closed = true;
         self.core.failSendReceipts();
     }
@@ -245,13 +259,10 @@ pub const Client = struct {
     }
     /// Cancel or await pending waitReadable() calls first.
     pub fn destroy(self: *Client) void {
-        if (!self.closed and !self.core.disconnect_queued) {
-            var payload = [_]u8{@backingInt(offline.Id.disconnect_notification)};
-            _ = self.sendControlWire(&payload, .reliable_ordered, 0, time.nowMilliseconds(self.io)) catch {};
-        }
         self.abort();
         self.socket.close();
         self.receipts.deinit();
+        self.receipt_workspace.deinit();
         self.core.deinit();
         self.allocator.free(self.receive_storage);
         self.allocator.free(self.messages);
@@ -287,7 +298,7 @@ pub const Client = struct {
             return err;
         };
         errdefer if (receipt) {
-            _ = self.core.send_receipts.remove(handle.id);
+            _ = self.core.send_receipts.swapRemove(handle.id);
         };
         const now_ms = time.nowMilliseconds(self.io);
         self.outbound_deadline_ms = now_ms;
@@ -413,6 +424,10 @@ pub const Client = struct {
             remaining -= 1;
             if (!std.meta.eql(message.from, self.server) or isLateOfflineReply(message.data)) continue;
             const now_ms = latest_ms;
+            if (self.core.dropPaused(message.data)) {
+                self.last_seen_ms = now_ms;
+                continue;
+            }
             var bridge: PollBridge = .{ .client = self, .context = context, .callback = on_message, .now_ms = now_ms };
             const processed_incoming = self.core.processIncomingCountedWithScratch(message.data, now_ms, self.frame_scratch, &bridge, PollBridge.deliver) catch |err| {
                 if (core_mod.incomingErrorDisposition(err) == .reject) {
@@ -435,7 +450,7 @@ pub const Client = struct {
             }
             if (bridge.remote_disconnect) {
                 self.flushReceipts() catch {};
-                self.abort();
+                self.finish();
                 return delivered;
             }
         }
@@ -535,6 +550,20 @@ pub const Client = struct {
         const deadline = time.deadline(now_ms, delay);
         self.ack_deadline_ms = if (self.ack_deadline_ms) |current| @min(current, deadline) else deadline;
     }
+    /// Stops taking in data until resumed, for an application that can't keep up. The sender backs off as it would
+    /// for a congested link, and nothing is lost. The idle timeout doesn't run meanwhile, but a disconnect goes
+    /// unnoticed too, so keep pauses short.
+    pub fn setReceivePaused(self: *Client, paused: bool) void {
+        if (paused) {
+            self.core.receive_paused = true;
+            return;
+        }
+        if (!self.core.receive_paused) return;
+        const missing = self.core.resumeReceive() orelse return;
+        if (self.closed) return;
+        self.queueReceipt(.{ .missing = missing }, time.nowMilliseconds(self.io)) catch return;
+        self.flushReceipts() catch {};
+    }
     fn flushReceipts(self: *Client) !void {
         _ = try self.flushReceiptsUpTo(self.receipts.count());
     }
@@ -581,7 +610,7 @@ pub const Client = struct {
             self.timer_cursor = @intCast((timer + 1) % 6);
             if (bridge) |delivery| if (delivery.remote_disconnect) {
                 self.flushReceipts() catch {};
-                self.abort();
+                self.finish();
                 break;
             };
         }
@@ -605,7 +634,7 @@ pub const Client = struct {
         var due: [256]recovery.Due = undefined;
         const batch = self.core.collectRetransmissions(now_ms, due[0..@min(due.len, remaining)], remaining);
         if (batch.exhausted != 0) return error.RetransmissionLimitExceeded;
-        for (batch.items) |item| self.socket.send(self.server, item.data) catch return error.TransportFailure;
+        for (batch.items) |item| self.socket.sendLossy(self.server, item.data) catch return error.TransportFailure;
         return receipts_sent + batch.inspected;
     }
 

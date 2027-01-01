@@ -3,10 +3,13 @@ const std = @import("std");
 const OwnedPayload = @import("../payload.zig").OwnedPayload;
 const time = @import("../util/time.zig");
 const frame = @import("../protocol/frame.zig");
+const allocation_failures = @import("../util/allocation_failures.zig");
 
 const none = std.math.maxInt(u32);
 const class_sizes = [_]usize{ 64, 256, 576, 1200 };
 const retained_block_parts = 256;
+/// Fragment storage kept once no message is incomplete.
+const idle_retained_bytes = 16 * 1024;
 
 pub const Metadata = packed struct(u64) {
     reliability: frame.Reliability = .unreliable,
@@ -84,15 +87,23 @@ pub const Reassembler = struct {
     }
 
     fn ensureMetadata(self: *Reassembler) !void {
-        if (self.assemblies.len != 0) return;
+        const old_len = self.assemblies.len;
+        if (self.assembly_count < old_len) return;
         const allocator = self.allocator;
-        const assemblies = try allocator.alloc(Assembly, self.limits.maximum_concurrent);
-        @memset(assemblies, .{});
+        const len = @min(self.limits.maximum_concurrent, @max(4, old_len * 2));
+        const assemblies = try allocator.alloc(Assembly, len);
         errdefer allocator.free(assemblies);
-        const fragment_blocks = try allocator.alloc([]Fragment, self.limits.maximum_concurrent);
-        @memset(fragment_blocks, &.{});
+        const fragment_blocks = try allocator.alloc([]Fragment, len);
         errdefer allocator.free(fragment_blocks);
-        const heap = try allocator.alloc(u32, self.limits.maximum_concurrent);
+        const heap = try allocator.alloc(u32, len);
+        @memcpy(assemblies[0..old_len], self.assemblies);
+        @memset(assemblies[old_len..], .{});
+        @memcpy(fragment_blocks[0..old_len], self.fragment_blocks);
+        @memset(fragment_blocks[old_len..], &.{});
+        @memcpy(heap[0..self.heap_len], self.heap[0..self.heap_len]);
+        allocator.free(self.assemblies);
+        allocator.free(self.fragment_blocks);
+        allocator.free(self.heap);
         self.assemblies = assemblies;
         self.fragment_blocks = fragment_blocks;
         self.heap = heap;
@@ -295,6 +306,18 @@ pub const Reassembler = struct {
             self.allocator.free(block);
             self.fragment_blocks[slot] = &.{};
         }
+        self.releaseIdle();
+    }
+
+    // Completed messages reuse their buffers, but a drained burst should not keep them.
+    fn releaseIdle(self: *Reassembler) void {
+        if (self.assembly_count != 0 or self.retained_bytes <= idle_retained_bytes) return;
+        for (self.fragment_blocks) |*block| {
+            for (block.*) |fragment| if (fragment.storage.len != 0) self.allocator.free(fragment.storage);
+            self.allocator.free(block.*);
+            block.* = &.{};
+        }
+        self.retained_bytes = 0;
     }
 
     fn freeFragments(self: *Reassembler, slot: usize) void {
@@ -616,7 +639,7 @@ fn checkReassemblyAllocationFailures(allocator: std.mem.Allocator) !void {
 }
 
 test "split reassembly handles every allocation failure" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReassemblyAllocationFailures, .{});
+    try allocation_failures.check(checkReassemblyAllocationFailures);
 }
 
 test "expiry inspects only due assemblies" {

@@ -87,18 +87,16 @@ const Server = struct {
             const r = &c.receiver_state;
             const rec = &c.recovery_state;
             const receipts = &session.receipts;
-            std.debug.print("memory session_struct={d} recovery_metadata={d} receive_windows={d} split_metadata={d} outbound_metadata={d} ordered_metadata={d} sequenced={d} ack_decode={d} receipts={d} tx_scratch={d} transmitter_inline={d}\n", .{
+            std.debug.print("memory session_struct={d} recovery_metadata={d} receive_windows={d} split_metadata={d} outbound_metadata={d} ordered_metadata={d} sequenced={d} receipts={d} transmitter={d}\n", .{
                 @sizeOf(raknet.Session),
-                sliceBytes(rec.slots) + sliceBytes(rec.heap) + sliceBytes(rec.blocks),
+                rec.metadataBytes(),
                 sliceBytes(r.datagram_storage) + sliceBytes(r.reliable_storage),
                 sliceBytes(r.splits.assemblies) + sliceBytes(r.splits.fragment_blocks) + sliceBytes(r.splits.heap),
                 sliceBytes(c.outbound_state.slots),
                 r.ordered.metadataCapacity(),
                 sliceBytes(r.sequenced),
-                sliceBytes(c.ack_records),
-                sliceBytes(receipts.ack_values) + sliceBytes(receipts.nack_values) + sliceBytes(receipts.records) + sliceBytes(receipts.wire_storage) + sliceBytes(receipts.messages),
-                session.scratch.len,
-                @sizeOf(@TypeOf(c.transmitter_state)),
+                sliceBytes(receipts.ack_values) + sliceBytes(receipts.nack_values),
+                sliceBytes(c.transmitter_state.channels),
             });
         }
     }
